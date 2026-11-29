@@ -174,6 +174,33 @@ async def test_sarvam_stt_realtime_forwards_min_speech_duration_and_threshold():
     assert call_kwargs["threshold"] == "0.3"
     await service._disconnect()
 
+
+@pytest.mark.asyncio
+async def test_sarvam_stt_realtime_formats_keyterms_as_json_array_of_strings():
+    import json
+    from unittest.mock import AsyncMock, MagicMock
+    from pipecat.services.sarvam.stt import SarvamSTTSettings
+
+    # Test keyterms format method directly
+    assert SarvamSTTService._format_keyterms(["Sarvam", "New Delhi"]) == json.dumps(["Sarvam", "New Delhi"])
+    assert SarvamSTTService._format_keyterms("Sarvam, New Delhi") == json.dumps(["Sarvam", "New Delhi"])
+    assert SarvamSTTService._format_keyterms(json.dumps(["Sarvam", "New Delhi"])) == json.dumps(["Sarvam", "New Delhi"])
+    assert SarvamSTTService._format_keyterms(None) is None
+    assert SarvamSTTService._format_keyterms("") is None
+
+    # Test in _connect for realtime streaming
+    service = SarvamSTTService(
+        api_key="test-key",
+        settings=SarvamSTTSettings(
+            model="saaras:v4",
+            keyterms=["Talkar", "Delhi"],
+        ),
+    )
+    mock_tm = MagicMock()
+    mock_tm.create_task.side_effect = lambda coro, *a, **k: (coro.close(), MagicMock())[1]
+    mock_tm.cancel_task = AsyncMock()
+    service._task_manager = mock_tm
+
     mock_client = MagicMock()
     mock_rt_streaming = MagicMock()
     mock_context = AsyncMock()
@@ -188,8 +215,10 @@ async def test_sarvam_stt_realtime_forwards_min_speech_duration_and_threshold():
     assert service._is_realtime_active is True
     mock_rt_streaming.connect.assert_called_once()
     call_kwargs = mock_rt_streaming.connect.call_args.kwargs
-    assert call_kwargs["min_speech_duration_ms"] == "120"
-    assert call_kwargs["threshold"] == "0.3"
+    # Must be valid JSON array of strings
+    assert "keyterms" in call_kwargs
+    parsed_keyterms = json.loads(call_kwargs["keyterms"])
+    assert parsed_keyterms == ["Talkar", "Delhi"]
     await service._disconnect()
 
 

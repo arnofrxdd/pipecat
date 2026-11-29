@@ -210,7 +210,7 @@ MODEL_CONFIGS: dict[str, ModelConfig] = {
         default_mode="transcribe",
         use_translate_endpoint=False,
         use_translate_method=False,
-        supports_keyterms=True,
+        supports_keyterms=False,
         use_realtime_endpoint=True,
         api_model="saaras:v3-realtime",
     ),
@@ -521,6 +521,35 @@ class SarvamSTTService(STTService):
             return language_to_sarvam_language(language)
         return self._config.default_language
 
+    @staticmethod
+    def _format_keyterms(keyterms: Any) -> str | None:
+        """Format keyterms as a JSON array string of up to 50 items (max 64 chars each) for Sarvam saaras:v4.
+
+        Sarvam requires keyterms to be a valid JSON-encoded array of strings, e.g. '["Sarvam","New Delhi"]'.
+        """
+        if not keyterms:
+            return None
+        import json
+
+        terms: list[str] = []
+        if isinstance(keyterms, (list, tuple, set)):
+            terms = [str(t).strip()[:64] for t in keyterms if str(t).strip()]
+        elif isinstance(keyterms, str):
+            keyterms_str = keyterms.strip()
+            if not keyterms_str:
+                return None
+            try:
+                parsed = json.loads(keyterms_str)
+                if isinstance(parsed, list):
+                    terms = [str(t).strip()[:64] for t in parsed if str(t).strip()]
+                elif parsed:
+                    terms = [str(parsed).strip()[:64]]
+            except Exception:
+                terms = [t.strip()[:64] for t in keyterms_str.split(",") if t.strip()]
+        if terms:
+            return json.dumps(terms[:50])
+        return None
+
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
 
@@ -817,11 +846,9 @@ class SarvamSTTService(STTService):
 
             # Add keyterms for models that support it (saaras:v4)
             if getattr(self._config, "supports_keyterms", False) and self._settings.keyterms:
-                import json
-                if isinstance(self._settings.keyterms, (list, tuple)):
-                    connect_kwargs["keyterms"] = json.dumps(list(self._settings.keyterms))
-                else:
-                    connect_kwargs["keyterms"] = str(self._settings.keyterms)
+                formatted_keyterms = self._format_keyterms(self._settings.keyterms)
+                if formatted_keyterms:
+                    connect_kwargs["keyterms"] = formatted_keyterms
 
             # Prompt support differs across sarvamai versions. Prefer connect-time prompt
             # when available and gracefully degrade if the SDK doesn't accept it.
@@ -888,10 +915,9 @@ class SarvamSTTService(STTService):
                 if self._settings.prompt is not None and self._config.supports_prompt:
                     realtime_kwargs["prompt"] = self._settings.prompt
                 if getattr(self._config, "supports_keyterms", False) and self._settings.keyterms:
-                    if isinstance(self._settings.keyterms, (list, tuple)):
-                        realtime_kwargs["keyterms"] = ", ".join(self._settings.keyterms)
-                    else:
-                        realtime_kwargs["keyterms"] = str(self._settings.keyterms)
+                    formatted_keyterms = self._format_keyterms(self._settings.keyterms)
+                    if formatted_keyterms:
+                        realtime_kwargs["keyterms"] = formatted_keyterms
 
                 # Realtime VAD parameters: forward min_speech_duration_ms and threshold
                 min_speech_dur = getattr(self._settings, "min_speech_duration_ms", NOT_GIVEN)
