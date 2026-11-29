@@ -76,3 +76,35 @@ def test_prepare_audio_chunk_does_not_duplicate_existing_riff_header():
     result = service._prepare_audio_chunk(existing_wav)
     assert result == existing_wav
 
+
+def test_sarvam_stt_dual_engine_model_routing():
+    from pipecat.services.sarvam.stt import SarvamSTTSettings
+
+    # Realtime flagship models
+    s_v4 = SarvamSTTService(api_key="test-key", settings=SarvamSTTSettings(model="saaras:v4"))
+    assert s_v4._config.use_realtime_endpoint is True
+    assert s_v4._config.api_model == "saaras:v4"
+    assert s_v4._config.default_language == "auto"
+
+    s_v4_rt = SarvamSTTService(api_key="test-key", settings=SarvamSTTSettings(model="saaras:v4-realtime"))
+    assert s_v4_rt._config.use_realtime_endpoint is True
+    assert s_v4_rt._config.api_model == "saaras:v4"
+    assert s_v4_rt._config.default_language == "auto"
+
+    # Legacy fallback models
+    s_v4_leg = SarvamSTTService(api_key="test-key", settings=SarvamSTTSettings(model="saaras:v4-legacy"))
+    assert s_v4_leg._config.use_realtime_endpoint is False
+    assert s_v4_leg._config.api_model == "saaras:v4"
+    assert s_v4_leg._config.default_language == "unknown"
+
+    s_v3 = SarvamSTTService(api_key="test-key", settings=SarvamSTTSettings(model="saaras:v3"))
+    assert s_v3._config.use_realtime_endpoint is False
+    assert s_v3._config.api_model == "saaras:v3"
+    assert s_v3._config.default_language == "unknown"
+
+    s_v25 = SarvamSTTService(api_key="test-key", settings=SarvamSTTSettings(model="saarika:v2.5"))
+    assert s_v25._config.use_realtime_endpoint is False
+    assert s_v25._config.api_model == "saarika:v2.5"
+    assert s_v25._config.default_language == "unknown"
+
+

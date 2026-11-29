@@ -25,6 +25,7 @@ from pipecat.frames.frames import (
     EndFrame,
     ErrorFrame,
     Frame,
+    InterimTranscriptionFrame,
     StartFrame,
     TranscriptionFrame,
     UserStartedSpeakingFrame,
@@ -104,6 +105,8 @@ class ModelConfig:
         default_mode: Default mode (None = not applicable).
         use_translate_endpoint: Whether to use speech_to_text_translate_streaming endpoint.
         use_translate_method: Whether to use translate() method instead of transcribe().
+        use_realtime_endpoint: Whether to use speech_to_text_realtime_streaming endpoint.
+        api_model: Model name passed to Sarvam API.
     """
 
     supports_prompt: bool
@@ -115,6 +118,8 @@ class ModelConfig:
     use_translate_endpoint: bool
     use_translate_method: bool
     supports_keyterms: bool = False
+    use_realtime_endpoint: bool = False
+    api_model: str | None = None
 
 
 MODEL_CONFIGS: dict[str, ModelConfig] = {
@@ -128,6 +133,8 @@ MODEL_CONFIGS: dict[str, ModelConfig] = {
         use_translate_endpoint=False,
         use_translate_method=False,
         supports_keyterms=False,
+        use_realtime_endpoint=False,
+        api_model="saarika:v2.5",
     ),
     "saaras:v2.5": ModelConfig(
         supports_prompt=True,
@@ -139,6 +146,8 @@ MODEL_CONFIGS: dict[str, ModelConfig] = {
         use_translate_endpoint=True,
         use_translate_method=True,
         supports_keyterms=False,
+        use_realtime_endpoint=False,
+        api_model="saaras:v2.5",
     ),
     "saaras:v3": ModelConfig(
         supports_prompt=False,
@@ -150,8 +159,10 @@ MODEL_CONFIGS: dict[str, ModelConfig] = {
         use_translate_endpoint=False,
         use_translate_method=False,
         supports_keyterms=False,
+        use_realtime_endpoint=False,
+        api_model="saaras:v3",
     ),
-    "saaras:v4": ModelConfig(
+    "saaras:v4-legacy": ModelConfig(
         supports_prompt=False,
         supports_mode=True,
         supports_language=True,
@@ -161,6 +172,47 @@ MODEL_CONFIGS: dict[str, ModelConfig] = {
         use_translate_endpoint=False,
         use_translate_method=False,
         supports_keyterms=True,
+        use_realtime_endpoint=False,
+        api_model="saaras:v4",
+    ),
+    "saaras:v4": ModelConfig(
+        supports_prompt=True,
+        supports_mode=True,
+        supports_language=True,
+        supports_vad_params=True,
+        default_language="auto",
+        default_mode="transcribe",
+        use_translate_endpoint=False,
+        use_translate_method=False,
+        supports_keyterms=True,
+        use_realtime_endpoint=True,
+        api_model="saaras:v4",
+    ),
+    "saaras:v4-realtime": ModelConfig(
+        supports_prompt=True,
+        supports_mode=True,
+        supports_language=True,
+        supports_vad_params=True,
+        default_language="auto",
+        default_mode="transcribe",
+        use_translate_endpoint=False,
+        use_translate_method=False,
+        supports_keyterms=True,
+        use_realtime_endpoint=True,
+        api_model="saaras:v4",
+    ),
+    "saaras:v3-realtime": ModelConfig(
+        supports_prompt=True,
+        supports_mode=True,
+        supports_language=True,
+        supports_vad_params=True,
+        default_language="auto",
+        default_mode="transcribe",
+        use_translate_endpoint=False,
+        use_translate_method=False,
+        supports_keyterms=True,
+        use_realtime_endpoint=True,
+        api_model="saaras:v3-realtime",
     ),
 }
 
@@ -488,7 +540,11 @@ class SarvamSTTService(STTService):
                 await self._start_metrics()
             elif isinstance(frame, (VADUserStoppedSpeakingFrame, UserStoppedSpeakingFrame)):
                 if self._socket_client:
-                    await self._socket_client.flush()
+                    if getattr(self._config, "use_realtime_endpoint", False):
+                        from sarvamai.types.realtime_flush import RealtimeFlush
+                        await self._socket_client.send_realtime_flush(RealtimeFlush())
+                    else:
+                        await self._socket_client.flush()
 
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
         """Apply a settings delta, validate, sync state, and reconnect.
@@ -663,29 +719,36 @@ class SarvamSTTService(STTService):
             return
 
         try:
-            audio = self._prepare_audio_chunk(audio)
-            # Convert audio bytes to base64 for Sarvam API
-            audio_base64 = base64.b64encode(audio).decode("utf-8")
-
-            # Convert input_audio_codec to encoding format (prepend "audio/" if needed)
-            encoding = (
-                self._input_audio_codec
-                if self._input_audio_codec.startswith("audio/")
-                else f"audio/{self._input_audio_codec}"
-            )
-
-            # Build method arguments
-            method_kwargs = {
-                "audio": audio_base64,
-                "encoding": encoding,
-                "sample_rate": self.sample_rate or self._init_sample_rate or 16000,
-            }
-
-            # Use appropriate method based on model configuration
-            if self._config.use_translate_method:
-                await self._socket_client.translate(**method_kwargs)
+            if getattr(self._config, "use_realtime_endpoint", False):
+                from sarvamai.types.realtime_audio_input import RealtimeAudioInput
+                audio_base64 = base64.b64encode(audio).decode("utf-8")
+                await self._socket_client.send_realtime_audio_input(
+                    RealtimeAudioInput(audio=audio_base64)
+                )
             else:
-                await self._socket_client.transcribe(**method_kwargs)
+                audio = self._prepare_audio_chunk(audio)
+                # Convert audio bytes to base64 for Sarvam API
+                audio_base64 = base64.b64encode(audio).decode("utf-8")
+
+                # Convert input_audio_codec to encoding format (prepend "audio/" if needed)
+                encoding = (
+                    self._input_audio_codec
+                    if self._input_audio_codec.startswith("audio/")
+                    else f"audio/{self._input_audio_codec}"
+                )
+
+                # Build method arguments
+                method_kwargs = {
+                    "audio": audio_base64,
+                    "encoding": encoding,
+                    "sample_rate": self.sample_rate or self._init_sample_rate or 16000,
+                }
+
+                # Use appropriate method based on model configuration
+                if self._config.use_translate_method:
+                    await self._socket_client.translate(**method_kwargs)
+                else:
+                    await self._socket_client.transcribe(**method_kwargs)
 
         except Exception as e:
             yield ErrorFrame(error=f"Error sending audio to Sarvam: {e}", exception=e)
@@ -700,8 +763,9 @@ class SarvamSTTService(STTService):
         try:
             sample_rate = self.sample_rate or self._init_sample_rate or 16000
             # Build common connection parameters
+            api_model = getattr(self._config, "api_model", None) or self._settings.model
             connect_kwargs = {
-                "model": self._settings.model,
+                "model": api_model,
                 "sample_rate": str(sample_rate),
             }
 
@@ -739,7 +803,10 @@ class SarvamSTTService(STTService):
             # Add language_code for models that support it
             language_string = self._get_language_string()
             if language_string is not None:
-                connect_kwargs["language_code"] = language_string
+                if not getattr(self._config, "use_realtime_endpoint", False) and language_string == "auto":
+                    connect_kwargs["language_code"] = "unknown"
+                else:
+                    connect_kwargs["language_code"] = language_string
 
             # Add mode for models that support it
             if self._config.supports_mode and self._mode is not None:
@@ -792,7 +859,36 @@ class SarvamSTTService(STTService):
                 return connect_fn(**kwargs)
 
             # Choose the appropriate endpoint based on model configuration
-            if self._config.use_translate_endpoint:
+            if getattr(self._config, "use_realtime_endpoint", False):
+                realtime_model = getattr(self._config, "api_model", "saaras:v4") or "saaras:v4"
+                realtime_kwargs = {
+                    "model": realtime_model,
+                    "sample_rate": str(sample_rate),
+                    "encoding": "linear16",
+                    "stream_type": "fast",
+                }
+                # Map language: "unknown" or None -> "auto"
+                language_string = self._get_language_string()
+                if not language_string or language_string == "unknown":
+                    realtime_kwargs["language_code"] = "auto"
+                else:
+                    realtime_kwargs["language_code"] = language_string
+
+                if self._mode is not None:
+                    realtime_kwargs["mode"] = self._mode
+                if self._settings.prompt is not None and self._config.supports_prompt:
+                    realtime_kwargs["prompt"] = self._settings.prompt
+                if getattr(self._config, "supports_keyterms", False) and self._settings.keyterms:
+                    if isinstance(self._settings.keyterms, (list, tuple)):
+                        realtime_kwargs["keyterms"] = ", ".join(self._settings.keyterms)
+                    else:
+                        realtime_kwargs["keyterms"] = str(self._settings.keyterms)
+
+                self._websocket_context = _connect_with_sdk_headers(
+                    self._sarvam_client.speech_to_text_realtime_streaming.connect,
+                    **realtime_kwargs,
+                )
+            elif self._config.use_translate_endpoint:
                 self._websocket_context = _connect_with_sdk_headers(
                     self._sarvam_client.speech_to_text_translate_streaming.connect,
                     **connect_kwargs,
@@ -889,6 +985,119 @@ class SarvamSTTService(STTService):
         logger.debug(f"Received response: {message}")
 
         try:
+            if getattr(self._config, "use_realtime_endpoint", False):
+                msg_type = type(message).__name__
+                dump_fn = getattr(message, "model_dump", None) or getattr(message, "dict", None)
+                msg_dict = dump_fn() if callable(dump_fn) else str(message)
+
+                if msg_type == "RealtimeTranscriptPartial":
+                    transcript = getattr(message, "text", "")
+                    if transcript and transcript.strip():
+                        language_code = getattr(message, "language", None)
+                        language = (
+                            self._map_language_code_to_enum(language_code)
+                            if language_code
+                            else Language.HI_IN
+                        )
+                        await self.push_frame(
+                            InterimTranscriptionFrame(
+                                transcript,
+                                self._user_id,
+                                time_now_iso8601(),
+                                language,
+                                result=msg_dict,
+                            )
+                        )
+                elif msg_type == "RealtimeTranscriptFinal":
+                    transcript = getattr(message, "text", "")
+                    language_code = getattr(message, "language", None)
+                    language = (
+                        self._map_language_code_to_enum(language_code)
+                        if language_code
+                        else Language.HI_IN
+                    )
+                    await self._call_event_handler("on_utterance_end")
+                    if transcript and transcript.strip():
+                        await self._handle_transcription(transcript, True, language)
+                        await self.emit_stt_usage_metrics()
+                        await self.push_frame(
+                            TranscriptionFrame(
+                                transcript,
+                                self._user_id,
+                                time_now_iso8601(),
+                                language,
+                                result=msg_dict,
+                                finalized=True,
+                            )
+                        )
+                    await self.stop_processing_metrics()
+                elif msg_type == "RealtimeVadSpeechStart":
+                    await self._start_metrics()
+                    if self._settings.vad_signals:
+                        await self._call_event_handler("on_speech_started")
+                        await self.broadcast_frame(UserStartedSpeakingFrame)
+                        await self.broadcast_interruption()
+                elif msg_type == "RealtimeVadSpeechEnd":
+                    if self._settings.vad_signals:
+                        await self._call_event_handler("on_speech_stopped")
+                        await self.broadcast_frame(UserStoppedSpeakingFrame)
+                return
+
+            if getattr(self._config, "use_realtime_endpoint", False):
+                msg_type = type(message).__name__
+                if msg_type == "RealtimeTranscriptPartial":
+                    transcript = getattr(message, "text", "")
+                    if transcript and transcript.strip():
+                        language_code = getattr(message, "language", None)
+                        language = (
+                            self._map_language_code_to_enum(language_code)
+                            if language_code
+                            else Language.HI_IN
+                        )
+                        await self.push_frame(
+                            InterimTranscriptionFrame(
+                                transcript,
+                                self._user_id,
+                                time_now_iso8601(),
+                                language,
+                                result=msg_dict,
+                            )
+                        )
+                elif msg_type == "RealtimeTranscriptFinal":
+                    transcript = getattr(message, "text", "")
+                    language_code = getattr(message, "language", None)
+                    language = (
+                        self._map_language_code_to_enum(language_code)
+                        if language_code
+                        else Language.HI_IN
+                    )
+                    await self._call_event_handler("on_utterance_end")
+                    if transcript and transcript.strip():
+                        await self._handle_transcription(transcript, True, language)
+                        await self.emit_stt_usage_metrics()
+                        await self.push_frame(
+                            TranscriptionFrame(
+                                transcript,
+                                self._user_id,
+                                time_now_iso8601(),
+                                language,
+                                result=msg_dict,
+                                finalized=True,
+                            )
+                        )
+                    await self.stop_processing_metrics()
+                elif msg_type == "RealtimeVadSpeechStart":
+                    await self._start_metrics()
+                    if self._settings.vad_signals:
+                        await self._call_event_handler("on_speech_started")
+                        await self.broadcast_frame(UserStartedSpeakingFrame)
+                        await self.broadcast_interruption()
+                elif msg_type == "RealtimeVadSpeechEnd":
+                    if self._settings.vad_signals:
+                        await self._call_event_handler("on_speech_stopped")
+                        await self.broadcast_frame(UserStoppedSpeakingFrame)
+                return
+
             if message.type == "events":
                 # VAD event
                 signal = message.data.signal_type
@@ -985,6 +1194,14 @@ class SarvamSTTService(STTService):
         Args:
             silence: Silent 16-bit mono PCM audio bytes.
         """
+        if getattr(self._config, "use_realtime_endpoint", False):
+            from sarvamai.types.realtime_ping import RealtimePing
+            try:
+                await self._socket_client.send_realtime_ping(RealtimePing())
+            except Exception as e:
+                logger.warning(f"Error sending keepalive ping to Sarvam: {e}")
+            return
+
         silence = self._prepare_audio_chunk(silence)
         audio_base64 = base64.b64encode(silence).decode("utf-8")
         encoding = (
