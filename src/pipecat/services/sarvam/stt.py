@@ -263,6 +263,7 @@ class SarvamSTTSettings(STTSettings):
     positive_speech_threshold: float | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
     negative_speech_threshold: float | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
     min_speech_frames: int | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    min_speech_duration_ms: int | str | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
     first_turn_min_speech_frames: int | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
     negative_frames_count: int | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
     negative_frames_window: int | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -382,6 +383,7 @@ class SarvamSTTService(STTService):
             positive_speech_threshold=None,
             negative_speech_threshold=None,
             min_speech_frames=None,
+            min_speech_duration_ms=None,
             first_turn_min_speech_frames=None,
             negative_frames_count=None,
             negative_frames_window=None,
@@ -487,6 +489,7 @@ class SarvamSTTService(STTService):
         self._socket_client = None
         self._receive_task = None
         self._needs_wav_header = True
+        self._is_realtime_active = False
 
         if default_settings.vad_signals:
             self._register_event_handler("on_speech_started")
@@ -540,7 +543,7 @@ class SarvamSTTService(STTService):
                 await self._start_metrics()
             elif isinstance(frame, (VADUserStoppedSpeakingFrame, UserStoppedSpeakingFrame)):
                 if self._socket_client:
-                    if getattr(self._config, "use_realtime_endpoint", False):
+                    if self._is_realtime_active:
                         from sarvamai.types.realtime_flush import RealtimeFlush
                         await self._socket_client.send_realtime_flush(RealtimeFlush())
                     else:
@@ -719,7 +722,7 @@ class SarvamSTTService(STTService):
             return
 
         try:
-            if getattr(self._config, "use_realtime_endpoint", False):
+            if self._is_realtime_active:
                 from sarvamai.types.realtime_audio_input import RealtimeAudioInput
                 audio_base64 = base64.b64encode(audio).decode("utf-8")
                 await self._socket_client.send_realtime_audio_input(
@@ -859,7 +862,13 @@ class SarvamSTTService(STTService):
                 return connect_fn(**kwargs)
 
             # Choose the appropriate endpoint based on model configuration
-            if getattr(self._config, "use_realtime_endpoint", False):
+            use_realtime = (
+                getattr(self._config, "use_realtime_endpoint", False)
+                and hasattr(self._sarvam_client, "speech_to_text_realtime_streaming")
+            )
+            self._is_realtime_active = use_realtime
+
+            if use_realtime:
                 realtime_model = getattr(self._config, "api_model", "saaras:v4") or "saaras:v4"
                 realtime_kwargs = {
                     "model": realtime_model,
@@ -884,6 +893,22 @@ class SarvamSTTService(STTService):
                     else:
                         realtime_kwargs["keyterms"] = str(self._settings.keyterms)
 
+                # Realtime VAD parameters: forward min_speech_duration_ms and threshold
+                min_speech_dur = getattr(self._settings, "min_speech_duration_ms", NOT_GIVEN)
+                if is_given(min_speech_dur) and min_speech_dur is not None:
+                    realtime_kwargs["min_speech_duration_ms"] = str(min_speech_dur)
+                elif is_given(self._settings.min_speech_frames) and self._settings.min_speech_frames is not None:
+                    # Convert frames (~30ms each) to milliseconds, floor at 80ms
+                    realtime_kwargs["min_speech_duration_ms"] = str(max(80, int(self._settings.min_speech_frames * 30)))
+                elif self._settings.high_vad_sensitivity:
+                    realtime_kwargs["min_speech_duration_ms"] = "120"
+
+                pos_thresh = getattr(self._settings, "positive_speech_threshold", NOT_GIVEN)
+                if is_given(pos_thresh) and pos_thresh is not None:
+                    realtime_kwargs["threshold"] = str(pos_thresh)
+                elif self._settings.high_vad_sensitivity:
+                    realtime_kwargs["threshold"] = "0.25"
+
                 self._websocket_context = _connect_with_sdk_headers(
                     self._sarvam_client.speech_to_text_realtime_streaming.connect,
                     **realtime_kwargs,
@@ -894,6 +919,11 @@ class SarvamSTTService(STTService):
                     **connect_kwargs,
                 )
             else:
+                if getattr(self._config, "use_realtime_endpoint", False) and not use_realtime:
+                    logger.warning(
+                        "Sarvam realtime streaming requested, but installed sarvamai SDK lacks "
+                        "'speech_to_text_realtime_streaming'. Falling back to standard streaming."
+                    )
                 self._websocket_context = _connect_with_sdk_headers(
                     self._sarvam_client.speech_to_text_streaming.connect,
                     **connect_kwargs,
@@ -947,6 +977,7 @@ class SarvamSTTService(STTService):
         websocket_context = self._websocket_context
         self._socket_client = None
         self._websocket_context = None
+        self._is_realtime_active = False
 
         if websocket_context and socket_client:
             try:
@@ -985,66 +1016,11 @@ class SarvamSTTService(STTService):
         logger.debug(f"Received response: {message}")
 
         try:
-            if getattr(self._config, "use_realtime_endpoint", False):
+            if self._is_realtime_active:
                 msg_type = type(message).__name__
                 dump_fn = getattr(message, "model_dump", None) or getattr(message, "dict", None)
                 msg_dict = dump_fn() if callable(dump_fn) else str(message)
 
-                if msg_type == "RealtimeTranscriptPartial":
-                    transcript = getattr(message, "text", "")
-                    if transcript and transcript.strip():
-                        language_code = getattr(message, "language", None)
-                        language = (
-                            self._map_language_code_to_enum(language_code)
-                            if language_code
-                            else Language.HI_IN
-                        )
-                        await self.push_frame(
-                            InterimTranscriptionFrame(
-                                transcript,
-                                self._user_id,
-                                time_now_iso8601(),
-                                language,
-                                result=msg_dict,
-                            )
-                        )
-                elif msg_type == "RealtimeTranscriptFinal":
-                    transcript = getattr(message, "text", "")
-                    language_code = getattr(message, "language", None)
-                    language = (
-                        self._map_language_code_to_enum(language_code)
-                        if language_code
-                        else Language.HI_IN
-                    )
-                    await self._call_event_handler("on_utterance_end")
-                    if transcript and transcript.strip():
-                        await self._handle_transcription(transcript, True, language)
-                        await self.emit_stt_usage_metrics()
-                        await self.push_frame(
-                            TranscriptionFrame(
-                                transcript,
-                                self._user_id,
-                                time_now_iso8601(),
-                                language,
-                                result=msg_dict,
-                                finalized=True,
-                            )
-                        )
-                    await self.stop_processing_metrics()
-                elif msg_type == "RealtimeVadSpeechStart":
-                    await self._start_metrics()
-                    if self._settings.vad_signals:
-                        await self._call_event_handler("on_speech_started")
-                        await self.broadcast_frame(UserStartedSpeakingFrame)
-                        await self.broadcast_interruption()
-                elif msg_type == "RealtimeVadSpeechEnd":
-                    if self._settings.vad_signals:
-                        await self._call_event_handler("on_speech_stopped")
-                        await self.broadcast_frame(UserStoppedSpeakingFrame)
-                return
-
-            if getattr(self._config, "use_realtime_endpoint", False):
-                msg_type = type(message).__name__
                 if msg_type == "RealtimeTranscriptPartial":
                     transcript = getattr(message, "text", "")
                     if transcript and transcript.strip():
@@ -1194,7 +1170,7 @@ class SarvamSTTService(STTService):
         Args:
             silence: Silent 16-bit mono PCM audio bytes.
         """
-        if getattr(self._config, "use_realtime_endpoint", False):
+        if self._is_realtime_active:
             from sarvamai.types.realtime_ping import RealtimePing
             try:
                 await self._socket_client.send_realtime_ping(RealtimePing())
