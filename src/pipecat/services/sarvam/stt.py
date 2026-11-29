@@ -265,6 +265,7 @@ class SarvamSTTSettings(STTSettings):
     min_speech_frames: int | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
     min_speech_duration_ms: int | str | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
     first_turn_min_speech_frames: int | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    silence_duration_ms: int | str | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
     negative_frames_count: int | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
     negative_frames_window: int | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
     start_speech_volume_threshold: float | None | _NotGiven = field(
@@ -385,6 +386,7 @@ class SarvamSTTService(STTService):
             min_speech_frames=None,
             min_speech_duration_ms=None,
             first_turn_min_speech_frames=None,
+            silence_duration_ms=None,
             negative_frames_count=None,
             negative_frames_window=None,
             start_speech_volume_threshold=None,
@@ -816,11 +818,23 @@ class SarvamSTTService(STTService):
 
             # Fine-grained VAD parameters (saaras:v3 only, sent as strings per SDK spec)
             if self._config.supports_vad_params:
+                min_frames = self._settings.min_speech_frames
+                min_dur_ms = getattr(self._settings, "min_speech_duration_ms", NOT_GIVEN)
+                if min_frames is None and is_given(min_dur_ms) and min_dur_ms is not None:
+                    try:
+                        min_frames = max(1, int(min_dur_ms) // 30)
+                    except (ValueError, TypeError):
+                        pass
+
+                first_turn_frames = getattr(self._settings, "first_turn_min_speech_frames", NOT_GIVEN)
+                if not is_given(first_turn_frames) or first_turn_frames is None:
+                    first_turn_frames = min_frames
+
                 _vad_params = {
                     "positive_speech_threshold": self._settings.positive_speech_threshold,
                     "negative_speech_threshold": self._settings.negative_speech_threshold,
-                    "min_speech_frames": self._settings.min_speech_frames,
-                    "first_turn_min_speech_frames": self._settings.first_turn_min_speech_frames,
+                    "min_speech_frames": min_frames,
+                    "first_turn_min_speech_frames": first_turn_frames,
                     "negative_frames_count": self._settings.negative_frames_count,
                     "negative_frames_window": self._settings.negative_frames_window,
                     "start_speech_volume_threshold": self._settings.start_speech_volume_threshold,
@@ -934,6 +948,12 @@ class SarvamSTTService(STTService):
                     realtime_kwargs["threshold"] = str(pos_thresh)
                 elif self._settings.high_vad_sensitivity:
                     realtime_kwargs["threshold"] = "0.25"
+
+                silence_dur = getattr(self._settings, "silence_duration_ms", NOT_GIVEN)
+                if is_given(silence_dur) and silence_dur is not None:
+                    realtime_kwargs["silence_duration_ms"] = str(silence_dur)
+                elif self._settings.high_vad_sensitivity:
+                    realtime_kwargs["silence_duration_ms"] = "250"
 
                 self._websocket_context = _connect_with_sdk_headers(
                     self._sarvam_client.speech_to_text_realtime_streaming.connect,

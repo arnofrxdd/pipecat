@@ -149,6 +149,7 @@ async def test_sarvam_stt_realtime_forwards_min_speech_duration_and_threshold():
             model="saaras:v4",
             min_speech_duration_ms=120,
             positive_speech_threshold=0.3,
+            silence_duration_ms=250,
         ),
     )
     mock_tm = MagicMock()
@@ -172,6 +173,42 @@ async def test_sarvam_stt_realtime_forwards_min_speech_duration_and_threshold():
     call_kwargs = mock_rt_streaming.connect.call_args.kwargs
     assert call_kwargs["min_speech_duration_ms"] == "120"
     assert call_kwargs["threshold"] == "0.3"
+    assert call_kwargs["silence_duration_ms"] == "250"
+    await service._disconnect()
+
+
+@pytest.mark.asyncio
+async def test_sarvam_stt_standard_streaming_first_turn_inherits_min_frames():
+    from unittest.mock import AsyncMock, MagicMock
+    from pipecat.services.sarvam.stt import SarvamSTTSettings
+
+    service = SarvamSTTService(
+        api_key="test-key",
+        settings=SarvamSTTSettings(
+            model="saaras:v4-legacy",
+            min_speech_frames=1,
+        ),
+    )
+    mock_tm = MagicMock()
+    mock_tm.create_task.side_effect = lambda coro, *a, **k: (coro.close(), MagicMock())[1]
+    mock_tm.cancel_task = AsyncMock()
+    service._task_manager = mock_tm
+
+    mock_client = MagicMock()
+    mock_streaming = MagicMock()
+    mock_context = AsyncMock()
+    mock_socket = MagicMock()
+    mock_context.__aenter__.return_value = mock_socket
+    mock_streaming.connect.return_value = mock_context
+    mock_client.speech_to_text_streaming = mock_streaming
+
+    service._sarvam_client = mock_client
+    await service._connect()
+
+    mock_streaming.connect.assert_called_once()
+    call_kwargs = mock_streaming.connect.call_args.kwargs
+    assert call_kwargs["min_speech_frames"] == "1"
+    assert call_kwargs["first_turn_min_speech_frames"] == "1"
     await service._disconnect()
 
 
