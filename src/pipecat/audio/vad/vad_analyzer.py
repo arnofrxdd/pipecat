@@ -222,21 +222,41 @@ class VADAnalyzer(ABC):
             volume = self._get_smoothed_volume(audio_frames)
             self._prev_volume = volume
 
-            if (
-                self._dynamic_tracker
-                and getattr(self._dynamic_tracker, "config", None)
-                and getattr(self._dynamic_tracker.config, "enabled", False)
-            ):
-                is_quiet_state = (self._vad_state == VADState.QUIET)
-                effective_min_volume = self._dynamic_tracker.update_and_get_threshold(
-                    smoothed_volume=volume,
-                    confidence=confidence,
-                    vad_state_quiet=is_quiet_state,
-                )
-            else:
-                effective_min_volume = self._params.min_volume
+            vad_frames = getattr(self, "_vad_frames", 256 if self.sample_rate <= 8000 else 512)
+            frame_duration = (vad_frames / self.sample_rate) if self.sample_rate > 0 else 0.032
 
-            speaking = confidence >= self._params.confidence and volume >= effective_min_volume
+            tracker_cfg = getattr(self._dynamic_tracker, "config", None) if self._dynamic_tracker else None
+            is_floor_enabled = bool(getattr(tracker_cfg, "enabled", False))
+            is_asym_enabled = bool(getattr(tracker_cfg, "asymmetric_enabled", False))
+
+            if tracker_cfg and (is_floor_enabled or is_asym_enabled):
+                is_quiet_state = (self._vad_state == VADState.QUIET)
+                is_speaking_state = self._vad_state in (VADState.SPEAKING, VADState.STOPPING)
+                if hasattr(self._dynamic_tracker, "get_effective_parameters"):
+                    vol_thresh, req_start_secs, conf_thresh = self._dynamic_tracker.get_effective_parameters(
+                        smoothed_volume=volume,
+                        confidence=confidence,
+                        vad_state_quiet=is_quiet_state,
+                        vad_state_speaking=is_speaking_state,
+                    )
+                else:
+                    vol_thresh = self._dynamic_tracker.update_and_get_threshold(
+                        smoothed_volume=volume,
+                        confidence=confidence,
+                        vad_state_quiet=is_quiet_state,
+                    )
+                    req_start_secs = self._params.start_secs
+                    conf_thresh = self._params.confidence
+
+                if is_asym_enabled:
+                    self._vad_start_frames = max(1, round(req_start_secs / frame_duration))
+                else:
+                    self._vad_start_frames = max(1, round(self._params.start_secs / frame_duration))
+            else:
+                vol_thresh = self._params.min_volume
+                conf_thresh = self._params.confidence
+
+            speaking = (confidence >= conf_thresh) and (volume >= vol_thresh)
 
             if speaking:
                 match self._vad_state:
