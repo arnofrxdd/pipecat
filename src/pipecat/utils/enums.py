@@ -20,6 +20,7 @@ class EndTaskReason(Enum):
     UNKNOWN = "unknown"
     TRANSFER_CALL = "transfer_call"
     PIPELINE_ERROR = "pipeline_error"
+    CARRIER_LOOPBACK = "carrier_loopback"
 
 
 class RealtimeFeedbackType(Enum):
