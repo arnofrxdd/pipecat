@@ -81,7 +81,7 @@ class TransportParams(BaseModel):
     audio_out_destinations: list[str] = Field(default_factory=list)
     audio_out_end_silence_secs: int = 2
     audio_out_auto_silence: bool = True
-    audio_out_max_consecutive_failures: int = 10
+    audio_out_max_consecutive_failures: int = 25
     audio_out_sleep_between_failures: float = 0.5
     audio_out_drain_timeout_secs: float = 5.0
     bot_vad_stop_secs: float = 3.0
