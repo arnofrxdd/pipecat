@@ -222,7 +222,7 @@ class SarvamLLMService(OpenAILLMService):
             else []
         )
 
-        logger.info(
+        logger.debug(
             f"[DEBUG-TRACE: LLM] Request START -> model={model}, temp={temp}, "
             f"reasoning_effort={effort}, tools={tool_names}, "
             f"total_messages={len(messages)}, last_role={last_role}, "
@@ -230,7 +230,7 @@ class SarvamLLMService(OpenAILLMService):
         )
         try:
             stream = await super().get_chat_completions(context)
-            logger.info(
+            logger.debug(
                 f"[DEBUG-TRACE: LLM] HTTP stream connection response received in {(time.monotonic() - t0)*1000:.1f}ms"
             )
             return stream
@@ -286,7 +286,7 @@ class SarvamLLMService(OpenAILLMService):
                 now = time.monotonic()
                 if first_chunk_time is None:
                     first_chunk_time = now
-                    logger.info(
+                    logger.debug(
                         f"[DEBUG-TRACE: LLM] FIRST chunk arrived from Sarvam in {(first_chunk_time - t_start)*1000:.1f}ms (TTFB)"
                     )
 
@@ -333,7 +333,7 @@ class SarvamLLMService(OpenAILLMService):
                     reasoning_chars += len(delta_reasoning)
                     if (now - last_reasoning_log_time) >= 1.5 or chunk_count <= 2:
                         last_reasoning_log_time = now
-                        logger.info(
+                        logger.debug(
                             f"[DEBUG-TRACE: LLM: REASONING] Chunk #{chunk_count} (+{(now - t_start)*1000:.1f}ms): "
                             f"accumulated {reasoning_chars} reasoning chars | latest: {repr(delta_reasoning[:60])}"
                         )
@@ -352,7 +352,7 @@ class SarvamLLMService(OpenAILLMService):
                     if tool_call.function and tool_call.function.name:
                         function_name += tool_call.function.name
                         tool_call_id = tool_call.id
-                        logger.info(
+                        logger.debug(
                             f"[DEBUG-TRACE: LLM: TOOL CALL] Tool name: '{tool_call.function.name}' (+{(now - t_start)*1000:.1f}ms)"
                         )
                     if tool_call.function and tool_call.function.arguments:
@@ -362,7 +362,7 @@ class SarvamLLMService(OpenAILLMService):
                     if first_content_time is None:
                         first_content_time = now
                         await self.stop_ttfb_metrics()
-                        logger.info(
+                        logger.debug(
                             f"[DEBUG-TRACE: LLM: FIRST CONTENT CHUNK] (+{(first_content_time - t_start)*1000:.1f}ms from stream start, "
                             f"reasoning_chars_before_content={reasoning_chars}): text={repr(delta.content)}"
                         )
@@ -379,7 +379,7 @@ class SarvamLLMService(OpenAILLMService):
 
         t_end = time.monotonic()
         total_duration_ms = (t_end - t_start) * 1000
-        logger.info(
+        logger.debug(
             f"[DEBUG-TRACE: LLM] Stream COMPLETED in {total_duration_ms:.1f}ms: "
             f"chunks={chunk_count}, content_chars={content_chars}, reasoning_chars={reasoning_chars}, "
             f"finish_reason={finish_reason}, "
@@ -416,7 +416,7 @@ class SarvamLLMService(OpenAILLMService):
                     )
                 )
 
-            logger.info(
+            logger.debug(
                 f"[DEBUG-TRACE: LLM] Dispatching function calls: {[fc.function_name for fc in function_calls]}"
             )
             await self.push_frame(

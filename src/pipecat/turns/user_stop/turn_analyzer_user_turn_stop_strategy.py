@@ -257,7 +257,7 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
         self._turn_analyzer.update_vad_start_secs(frame.start_secs)
         self._vad_user_speaking = True
         if self._user_speech_timeout_task:
-            logger.info(
+            logger.debug(
                 "[DEBUG-TRACE: SMART-TURN] User resumed speaking before debounce elapsed! Extending turn and cancelling stop."
             )
         await self._discard_pending_end_of_turn()
@@ -435,7 +435,7 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
             if self._timeout_task:
                 await self.task_manager.cancel_task(self._timeout_task)
                 self._timeout_task = None
-            logger.info(
+            logger.debug(
                 f"[DEBUG-TRACE: SMART-TURN] Incomplete turn silence timeout reached ({getattr(self._turn_analyzer.params, 'stop_secs', 'unknown')}s) -> triggering turn STOPPED immediately"
             )
             await self.trigger_user_turn_stopped()
@@ -462,7 +462,7 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
             if self._timeout_task:
                 await self.task_manager.cancel_task(self._timeout_task)
                 self._timeout_task = None
-            logger.info(
+            logger.debug(
                 f"[DEBUG-TRACE: SMART-TURN] Turn complete & transcript finalized ('{self._text}') -> triggering turn STOPPED"
             )
             await self.trigger_user_turn_stopped()
