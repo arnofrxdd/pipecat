@@ -14,7 +14,9 @@ from pipecat.frames.frames import (
     Frame,
     InterimTranscriptionFrame,
     TranscriptionFrame,
+    UserMuteStartedFrame,
     VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
 from pipecat.turns.types import ProcessFrameResult
 from pipecat.turns.user_start.base_user_turn_start_strategy import BaseUserTurnStartStrategy
@@ -53,14 +55,17 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         self._use_interim = use_interim
         self._allow_transcription_fallback = allow_transcription_fallback
         self._bot_speaking = False
+        self._vad_speaking = False
 
     async def handle_user_turn_started(self):
         """Ready the strategy for a new user turn.
 
-        Clears the bot-speaking flag so the next turn's word counting starts
-        from the single-word interruption threshold.
+        Clears the bot-speaking and VAD-speaking flags so the next turn's word
+        counting starts from the single-word interruption threshold and does not
+        retroactively re-trigger on a subsequent BotStoppedSpeakingFrame.
         """
         self._bot_speaking = False
+        self._vad_speaking = False
 
     async def process_frame(self, frame: Frame) -> ProcessFrameResult:
         """Process an incoming frame to detect the start of a user turn.
@@ -77,13 +82,16 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         if isinstance(frame, BotStartedSpeakingFrame):
             await self._handle_bot_started_speaking(frame)
         elif isinstance(frame, BotStoppedSpeakingFrame):
-            await self._handle_bot_stopped_speaking(frame)
+            return await self._handle_bot_stopped_speaking(frame)
         elif isinstance(frame, VADUserStartedSpeakingFrame):
+            self._vad_speaking = True
             # When bot is silent, any voice starts the user turn immediately (0ms delay),
             # allowing downstream turn analyzers to track the turn from speech onset.
             if not self._bot_speaking:
                 await self.trigger_user_turn_started()
                 return ProcessFrameResult.STOP
+        elif isinstance(frame, (VADUserStoppedSpeakingFrame, UserMuteStartedFrame)):
+            self._vad_speaking = False
         elif isinstance(frame, TranscriptionFrame):
             return await self._handle_transcription(frame)
         elif isinstance(frame, InterimTranscriptionFrame) and self._use_interim:
@@ -101,15 +109,26 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         """
         self._bot_speaking = True
 
-    async def _handle_bot_stopped_speaking(self, frame: BotStoppedSpeakingFrame):
-        """Handle bot started speaking frame.
+    async def _handle_bot_stopped_speaking(
+        self, frame: BotStoppedSpeakingFrame
+    ) -> ProcessFrameResult:
+        """Handle bot stopped speaking frame.
 
-        If the bot is not speaking we want to interrupt if we get a single word.
+        If the user is already actively speaking (e.g. started during the
+        output transport's stop-tail window), immediately hand off to start the
+        user turn instead of dropping the VAD start event.
 
         Args:
             frame: The frame to be processed.
+
+        Returns:
+            STOP if a retroactive turn start was triggered, CONTINUE otherwise.
         """
         self._bot_speaking = False
+        if self._vad_speaking:
+            await self.trigger_user_turn_started()
+            return ProcessFrameResult.STOP
+        return ProcessFrameResult.CONTINUE
 
     async def _handle_transcription(
         self, frame: TranscriptionFrame | InterimTranscriptionFrame
@@ -125,7 +144,8 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         if not self._bot_speaking and not self._allow_transcription_fallback:
             # In strict acoustic mode, transcriptions alone cannot start a user turn
             # when the bot is silent; only VADUserStartedSpeakingFrame can.
-            await self.trigger_reset_aggregation()
+            # Do not reset aggregation here: if a user turn is already active,
+            # resetting would wipe the in-progress user transcription.
             return ProcessFrameResult.CONTINUE
 
         min_words = self._min_words if self._bot_speaking else 1

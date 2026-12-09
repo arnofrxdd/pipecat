@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 from pipecat.audio.turn.base_turn_analyzer import EndOfTurnState
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
     STTMetadataFrame,
     TranscriptionFrame,
     UserStartedSpeakingFrame,
@@ -301,6 +302,55 @@ class TestUserTurnController(unittest.IsolatedAsyncioTestCase):
             TranscriptionFrame(text="How are you?", user_id="cat", timestamp="")
         )
         self.assertEqual(should_start, 2)
+
+    async def test_min_words_retroactive_vad_handoff_tail_speech(self):
+        """1-word tail speech overlapping BotStoppedSpeakingFrame starts and completes a turn."""
+        controller = UserTurnController(
+            user_turn_strategies=UserTurnStrategies(
+                start=[
+                    MinWordsUserTurnStartStrategy(
+                        min_words=2, allow_transcription_fallback=False
+                    )
+                ],
+                stop=[SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=0.05)],
+            ),
+            user_turn_stop_timeout=USER_TURN_STOP_TIMEOUT,
+        )
+
+        await controller.setup(self.task_manager)
+
+        start_count = 0
+        stop_count = 0
+
+        @controller.event_handler("on_user_turn_started")
+        async def on_user_turn_started(controller, strategy, params):
+            nonlocal start_count
+            start_count += 1
+
+        @controller.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(controller, strategy, params):
+            nonlocal stop_count
+            stop_count += 1
+
+        await controller.process_frame(BotStartedSpeakingFrame())
+        # User starts saying "Hello?" during the output transport's stop-tail window.
+        await controller.process_frame(VADUserStartedSpeakingFrame(timestamp=1.0, start_secs=0.0))
+        self.assertEqual(start_count, 0)
+        self.assertFalse(controller.has_active_user_turn)
+
+        # BotStoppedSpeakingFrame arrives while user is still speaking -> retroactive turn start.
+        await controller.process_frame(BotStoppedSpeakingFrame())
+        self.assertEqual(start_count, 1)
+        self.assertTrue(controller.has_active_user_turn)
+
+        await controller.process_frame(
+            TranscriptionFrame(text="Hello?", user_id="user", timestamp="")
+        )
+        await controller.process_frame(VADUserStoppedSpeakingFrame(timestamp=1.3, stop_secs=0.1))
+        await asyncio.sleep(0.1)
+
+        self.assertEqual(stop_count, 1)
+        self.assertFalse(controller.has_active_user_turn)
 
     async def test_user_turn_stop_timeout_no_transcription(self):
         controller = UserTurnController(

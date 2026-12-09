@@ -15,6 +15,7 @@ from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     InterimTranscriptionFrame,
     TranscriptionFrame,
+    UserMuteStartedFrame,
     UserStartedSpeakingFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
@@ -202,6 +203,117 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result, ProcessFrameResult.STOP)
         self.assertTrue(should_start)
+
+    async def test_active_turn_does_not_reset_aggregation_when_fallback_disabled(self):
+        """Transcriptions when bot is silent must not reset aggregation."""
+        strategy = MinWordsUserTurnStartStrategy(
+            min_words=2, allow_transcription_fallback=False
+        )
+
+        reset_count = 0
+
+        @strategy.event_handler("on_reset_aggregation")
+        async def on_reset_aggregation(strategy):
+            nonlocal reset_count
+            reset_count += 1
+
+        await strategy.process_frame(
+            VADUserStartedSpeakingFrame(timestamp=1.0, start_secs=0.0)
+        )
+        await strategy.handle_user_turn_started()
+
+        await strategy.process_frame(
+            InterimTranscriptionFrame(text="Yes", user_id="user", timestamp="")
+        )
+        await strategy.process_frame(
+            TranscriptionFrame(text="Yes I am interested", user_id="user", timestamp="")
+        )
+        self.assertEqual(reset_count, 0)
+
+    async def test_retroactive_vad_handoff_on_bot_stopped_speaking(self):
+        """Active VAD at BotStoppedSpeakingFrame triggers user turn start."""
+        strategy = MinWordsUserTurnStartStrategy(min_words=2)
+
+        starts = 0
+
+        @strategy.event_handler("on_user_turn_started")
+        async def on_user_turn_started(strategy, params):
+            nonlocal starts
+            starts += 1
+
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        result = await strategy.process_frame(
+            VADUserStartedSpeakingFrame(timestamp=1.0, start_secs=0.0)
+        )
+        self.assertEqual(result, ProcessFrameResult.CONTINUE)
+        self.assertEqual(starts, 0)
+
+        result = await strategy.process_frame(BotStoppedSpeakingFrame())
+        self.assertEqual(result, ProcessFrameResult.STOP)
+        self.assertEqual(starts, 1)
+
+    async def test_ended_vad_before_bot_stopped_does_not_trigger(self):
+        """Noise/cough that ended before BotStoppedSpeakingFrame must not trigger."""
+        strategy = MinWordsUserTurnStartStrategy(min_words=2)
+
+        starts = 0
+
+        @strategy.event_handler("on_user_turn_started")
+        async def on_user_turn_started(strategy, params):
+            nonlocal starts
+            starts += 1
+
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStartedSpeakingFrame(timestamp=1.0, start_secs=0.0))
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(timestamp=1.2, stop_secs=0.2))
+
+        result = await strategy.process_frame(BotStoppedSpeakingFrame())
+        self.assertEqual(result, ProcessFrameResult.CONTINUE)
+        self.assertEqual(starts, 0)
+
+    async def test_muted_mid_speech_clears_vad_state(self):
+        """UserMuteStartedFrame clears _vad_speaking so BotStoppedSpeakingFrame won't fire."""
+        strategy = MinWordsUserTurnStartStrategy(min_words=2)
+
+        starts = 0
+
+        @strategy.event_handler("on_user_turn_started")
+        async def on_user_turn_started(strategy, params):
+            nonlocal starts
+            starts += 1
+
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStartedSpeakingFrame(timestamp=1.0, start_secs=0.0))
+        await strategy.process_frame(UserMuteStartedFrame())
+
+        result = await strategy.process_frame(BotStoppedSpeakingFrame())
+        self.assertEqual(result, ProcessFrameResult.CONTINUE)
+        self.assertEqual(starts, 0)
+
+    async def test_mid_speech_min_words_interruption_does_not_double_trigger(self):
+        """Interruption via min_words clears _vad_speaking before BotStoppedSpeakingFrame."""
+        strategy = MinWordsUserTurnStartStrategy(min_words=2)
+
+        starts = 0
+
+        @strategy.event_handler("on_user_turn_started")
+        async def on_user_turn_started(strategy, params):
+            nonlocal starts
+            starts += 1
+
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStartedSpeakingFrame(timestamp=1.0, start_secs=0.0))
+        result = await strategy.process_frame(
+            TranscriptionFrame(text="Wait stop", user_id="user", timestamp="")
+        )
+        self.assertEqual(result, ProcessFrameResult.STOP)
+        self.assertEqual(starts, 1)
+
+        await strategy.handle_user_turn_started()
+
+        result = await strategy.process_frame(BotStoppedSpeakingFrame())
+        self.assertEqual(result, ProcessFrameResult.CONTINUE)
+        self.assertEqual(starts, 1)
 
 
 class TestVADUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
