@@ -11,6 +11,7 @@ API. It supports real-time transcription with Voice Activity Detection (VAD) and
 can handle multiple audio formats for Indian language speech recognition.
 """
 
+import asyncio
 import base64
 import struct
 from collections.abc import AsyncGenerator
@@ -492,6 +493,9 @@ class SarvamSTTService(STTService):
         self._receive_task = None
         self._needs_wav_header = True
         self._is_realtime_active = False
+        self._closing = False
+        self._reconnect_lock = asyncio.Lock()
+        self._last_reconnect_at = 0.0
 
         if default_settings.vad_signals:
             self._register_event_handler("on_speech_started")
@@ -689,6 +693,7 @@ class SarvamSTTService(STTService):
             frame: The start frame containing initialization parameters.
         """
         await super().start(frame)
+        self._closing = False
         await self._connect()
 
     async def stop(self, frame: EndFrame):
@@ -697,6 +702,7 @@ class SarvamSTTService(STTService):
         Args:
             frame: The end frame.
         """
+        self._closing = True
         await super().stop(frame)
         await self._disconnect()
 
@@ -706,6 +712,7 @@ class SarvamSTTService(STTService):
         Args:
             frame: The cancel frame.
         """
+        self._closing = True
         await super().cancel(frame)
         await self._disconnect()
 
@@ -739,6 +746,79 @@ class SarvamSTTService(STTService):
             return wav_header + audio
         return audio
 
+    _RECONNECT_COOLDOWN_SECONDS = 2.0
+
+    @staticmethod
+    def _is_connection_error(exc: Exception) -> bool:
+        """Return True if exception indicates a dropped/closed WebSocket."""
+        msg = str(exc).lower()
+        cls_name = type(exc).__name__.lower()
+        return (
+            "connectionclosed" in cls_name
+            or "websocket" in cls_name
+            or isinstance(exc, (ConnectionError, EOFError, TimeoutError))
+            or "no close frame" in msg
+            or "connection closed" in msg
+            or "not connected" in msg
+        )
+
+    async def _send_audio_payload(self, audio: bytes) -> None:
+        """Send a single audio chunk over the active Sarvam WebSocket."""
+        if not self._socket_client:
+            raise ConnectionError("Sarvam WebSocket is not connected")
+
+        if self._is_realtime_active:
+            from sarvamai.types.realtime_audio_input import RealtimeAudioInput
+
+            audio_base64 = base64.b64encode(audio).decode("utf-8")
+            await self._socket_client.send_realtime_audio_input(
+                RealtimeAudioInput(audio=audio_base64)
+            )
+            return
+
+        prepared = self._prepare_audio_chunk(audio)
+        audio_base64 = base64.b64encode(prepared).decode("utf-8")
+        encoding = (
+            self._input_audio_codec
+            if self._input_audio_codec.startswith("audio/")
+            else f"audio/{self._input_audio_codec}"
+        )
+        method_kwargs = {
+            "audio": audio_base64,
+            "encoding": encoding,
+            "sample_rate": self.sample_rate or self._init_sample_rate or 16000,
+        }
+        if self._config.use_translate_method:
+            await self._socket_client.translate(**method_kwargs)
+        else:
+            await self._socket_client.transcribe(**method_kwargs)
+
+    async def _reconnect(self, *, force: bool = False) -> bool:
+        """Safely reconnect Sarvam WebSocket under lock with cooldown."""
+        if self._closing:
+            return False
+
+        async with self._reconnect_lock:
+            if self._closing:
+                return False
+            loop_time = asyncio.get_running_loop().time()
+            if (
+                not force
+                and self._socket_client is not None
+                and (loop_time - self._last_reconnect_at) < self._RECONNECT_COOLDOWN_SECONDS
+            ):
+                return True
+
+            if not force and (loop_time - self._last_reconnect_at) < self._RECONNECT_COOLDOWN_SECONDS:
+                return False
+
+            self._last_reconnect_at = loop_time
+            await self._disconnect()
+            if self._closing:
+                return False
+            await self._connect()
+            return self._socket_client is not None
+
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Send audio data to Sarvam for transcription.
 
@@ -748,43 +828,39 @@ class SarvamSTTService(STTService):
         Yields:
             Frame: None (transcription results come via WebSocket callbacks).
         """
-        if not self._socket_client:
+        if self._closing:
             yield None
             return
 
+        if not self._socket_client:
+            reconnected = await self._reconnect()
+            if not reconnected:
+                yield None
+                return
+
         try:
-            if self._is_realtime_active:
-                from sarvamai.types.realtime_audio_input import RealtimeAudioInput
-                audio_base64 = base64.b64encode(audio).decode("utf-8")
-                await self._socket_client.send_realtime_audio_input(
-                    RealtimeAudioInput(audio=audio_base64)
-                )
-            else:
-                audio = self._prepare_audio_chunk(audio)
-                # Convert audio bytes to base64 for Sarvam API
-                audio_base64 = base64.b64encode(audio).decode("utf-8")
-
-                # Convert input_audio_codec to encoding format (prepend "audio/" if needed)
-                encoding = (
-                    self._input_audio_codec
-                    if self._input_audio_codec.startswith("audio/")
-                    else f"audio/{self._input_audio_codec}"
-                )
-
-                # Build method arguments
-                method_kwargs = {
-                    "audio": audio_base64,
-                    "encoding": encoding,
-                    "sample_rate": self.sample_rate or self._init_sample_rate or 16000,
-                }
-
-                # Use appropriate method based on model configuration
-                if self._config.use_translate_method:
-                    await self._socket_client.translate(**method_kwargs)
-                else:
-                    await self._socket_client.transcribe(**method_kwargs)
-
+            await self._send_audio_payload(audio)
         except Exception as e:
+            if self._closing:
+                yield None
+                return
+
+            if self._is_connection_error(e):
+                logger.warning(f"Sarvam WebSocket dropped ({e}); attempting reconnect")
+                reconnected = await self._reconnect(force=True)
+                if reconnected:
+                    try:
+                        await self._send_audio_payload(audio)
+                        yield None
+                        return
+                    except Exception as retry_err:
+                        yield ErrorFrame(
+                            error=f"Error sending audio to Sarvam after reconnect: {retry_err}",
+                            exception=retry_err,
+                        )
+                        yield None
+                        return
+
             yield ErrorFrame(error=f"Error sending audio to Sarvam: {e}", exception=e)
 
         yield None
@@ -1049,6 +1125,11 @@ class SarvamSTTService(STTService):
             # Messages will be handled via the _message_handler callback
             await self._socket_client.start_listening()
         except Exception as e:
+            if self._closing:
+                return
+            if self._is_connection_error(e):
+                logger.warning(f"Sarvam receive task connection closed: {e}")
+                return
             await self.push_error(error_msg=f"Sarvam receive task error: {e}", exception=e)
 
     async def _handle_message(self, message):

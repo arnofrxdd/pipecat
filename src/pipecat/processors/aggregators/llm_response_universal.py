@@ -780,6 +780,8 @@ class LLMUserAggregator(LLMContextAggregator):
         if self._vad_controller:
             await self._vad_controller.process_frame(frame)
 
+        transcription_skipped_no_turn = False
+
         if isinstance(frame, StartFrame):
             # Push StartFrame before start(), because we want StartFrame to be
             # processed by every processor before any other frame is processed.
@@ -794,7 +796,13 @@ class LLMUserAggregator(LLMContextAggregator):
             await self._cancel(frame)
             await self.push_frame(frame, direction)
         elif isinstance(frame, TranscriptionFrame):
-            await self._handle_transcription(frame)
+            if (
+                not self._params.allow_transcription_fallback
+                and not self._user_turn_controller.has_active_user_turn
+            ):
+                transcription_skipped_no_turn = True
+            else:
+                await self._handle_transcription(frame)
         elif isinstance(frame, (InterimTranscriptionFrame, TranslationFrame)):
             # Interim transcriptions and translations are consumed here
             # and not pushed downstream, same as final TranscriptionFrame.
@@ -835,6 +843,12 @@ class LLMUserAggregator(LLMContextAggregator):
             await self.push_frame(frame, direction)
 
         await self._user_turn_controller.process_frame(frame)
+
+        if (
+            transcription_skipped_no_turn
+            and self._user_turn_controller.has_active_user_turn
+        ):
+            await self._handle_transcription(frame)
 
         await self._user_idle_controller.process_frame(frame)
 

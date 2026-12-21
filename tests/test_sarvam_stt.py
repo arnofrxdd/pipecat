@@ -259,4 +259,58 @@ async def test_sarvam_stt_realtime_formats_keyterms_as_json_array_of_strings():
     await service._disconnect()
 
 
+@pytest.mark.asyncio
+async def test_sarvam_stt_reconnects_and_retries_on_connection_closed():
+    from unittest.mock import AsyncMock, MagicMock
+
+    service = SarvamSTTService(api_key="test-key")
+    mock_tm = MagicMock()
+    mock_tm.create_task.side_effect = lambda coro, *a, **k: (coro.close(), MagicMock())[1]
+    mock_tm.cancel_task = AsyncMock()
+    service._task_manager = mock_tm
+
+    class ConnectionClosedError(Exception):
+        pass
+
+    dead_socket = MagicMock()
+    dead_socket.transcribe = AsyncMock(
+        side_effect=ConnectionClosedError("no close frame received or sent")
+    )
+    dead_ctx = AsyncMock()
+    dead_ctx.__aenter__.return_value = dead_socket
+
+    fresh_socket = MagicMock()
+    fresh_socket.transcribe = AsyncMock(return_value=None)
+    fresh_ctx = AsyncMock()
+    fresh_ctx.__aenter__.return_value = fresh_socket
+
+    mock_streaming = MagicMock()
+    mock_streaming.connect.side_effect = [dead_ctx, fresh_ctx]
+    mock_client = MagicMock()
+    mock_client.speech_to_text_streaming = mock_streaming
+    service._sarvam_client = mock_client
+
+    await service._connect()
+    assert service._socket_client is dead_socket
+
+    frames = [f async for f in service.run_stt(b"\x01\x02" * 160)]
+    assert frames == [None]
+    assert service._socket_client is fresh_socket
+    fresh_socket.transcribe.assert_awaited_once()
+    await service._disconnect()
+
+
+@pytest.mark.asyncio
+async def test_sarvam_stt_does_not_reconnect_when_closing():
+    from unittest.mock import AsyncMock
+
+    service = SarvamSTTService(api_key="test-key")
+    service._closing = True
+    service._connect = AsyncMock()
+
+    frames = [f async for f in service.run_stt(b"\x01\x02" * 160)]
+    assert frames == [None]
+    service._connect.assert_not_awaited()
+
+
 
