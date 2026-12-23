@@ -16,12 +16,10 @@ Note:
 """
 
 import asyncio
-from enum import Enum
 
 from loguru import logger
 
 from pipecat.frames.frames import (
-    CancelFrame,
     EndFrame,
     Frame,
     FunctionCallCancelFrame,
@@ -306,22 +304,18 @@ class ClassifierUpstreamGate(FrameProcessor):
         self._gate_open = False
 
 
-class ClassifierState(Enum):
-    """States for the voicemail classification lifecycle."""
-
-    UNDECIDED = "undecided"
-    VOICEMAIL_PENDING = "voicemail_pending"
-    CONVERSATION = "conversation"
-    VOICEMAIL_CONFIRMED = "voicemail_confirmed"
-
-
 class ClassificationProcessor(FrameProcessor):
     """Processor that handles LLM classification responses and triggers events.
 
-    Supports an optional deferred-hangup grace window (``recovery_grace_secs``)
-    so that if an initial carrier/voicemail prompt triggers ``VOICEMAIL`` and a
-    live human picks up shortly afterward, the call recovers to ``CONVERSATION``
-    without dropping.
+    This processor aggregates LLM text tokens into complete responses and analyzes
+    them to determine if the call reached a voicemail system or a live person.
+    It uses the LLM response frame delimiters (LLMFullResponseStartFrame and
+    LLMFullResponseEndFrame) to ensure complete token aggregation regardless
+    of how the LLM tokenizes the response words.
+
+    The processor expects responses containing either "CONVERSATION" (indicating
+    a human answered) or "VOICEMAIL" (indicating an automated system). Once a
+    decision is made, it triggers the appropriate notifications and event handlers.
     """
 
     def __init__(
@@ -330,199 +324,80 @@ class ClassificationProcessor(FrameProcessor):
         gate_notifier: BaseNotifier,
         conversation_notifier: BaseNotifier,
         voicemail_notifier: BaseNotifier,
-        context: LLMContext | None = None,
-        recovery_grace_secs: float = 0.0,
-        max_recovery_rechecks: int = 2,
     ):
         """Initialize the voicemail processor."""
         super().__init__()
         self._gate_notifier = gate_notifier
         self._conversation_notifier = conversation_notifier
         self._voicemail_notifier = voicemail_notifier
-        self._context = context
-        self._recovery_grace_secs = max(0.0, float(recovery_grace_secs or 0.0))
-        self._max_recovery_rechecks = max(1, int(max_recovery_rechecks or 2))
-        self._hard_cap_secs = self._recovery_grace_secs + 4.0
 
-        # Register events
+        # Register the conversation and voicemail detected events
         self._register_event_handler("on_conversation_detected")
         self._register_event_handler("on_voicemail_detected")
-        self._register_event_handler("on_voicemail_pending")
-        self._register_event_handler("on_voicemail_recovered")
 
-        # Monotonic state machine protected by _state_lock
-        self._state = ClassifierState.UNDECIDED
-        self._state_lock = asyncio.Lock()
+        # Aggregation state for collecting complete LLM responses
         self._processing_response = False
         self._response_buffer = ""
-        self._user_speaking = False
-        self._classification_in_flight = False
-        self._recheck_count = 0
-        self._grace_expired_waiting_turn = False
-        self._cancelled = False
-        self._grace_timer: asyncio.TimerHandle | None = None
-        self._hard_cap_timer: asyncio.TimerHandle | None = None
-
-    @property
-    def _decision_made(self) -> bool:
-        """Backwards-compatible property indicating a terminal decision."""
-        return self._state in (ClassifierState.CONVERSATION, ClassifierState.VOICEMAIL_CONFIRMED)
-
-    def _cancel_recovery_timers(self):
-        if self._grace_timer:
-            self._grace_timer.cancel()
-            self._grace_timer = None
-        if self._hard_cap_timer:
-            self._hard_cap_timer.cancel()
-            self._hard_cap_timer = None
-
-    async def cleanup(self):
-        """Cancel any pending recovery timers on teardown."""
-        await super().cleanup()
-        self._cancelled = True
-        self._cancel_recovery_timers()
+        self._decision_made = False
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process frames and handle LLM classification responses."""
         await super().process_frame(frame, direction)
 
-        if isinstance(frame, (CancelFrame, EndFrame, StopFrame)):
-            self._cancelled = True
-            self._cancel_recovery_timers()
-            await self.push_frame(frame, direction)
-            return
-
-        if isinstance(frame, UserStartedSpeakingFrame):
-            self._user_speaking = True
-            await self.push_frame(frame, direction)
-            return
-
-        if isinstance(frame, UserStoppedSpeakingFrame):
-            self._user_speaking = False
-            await self.push_frame(frame, direction)
-            return
-
         if isinstance(frame, LLMFullResponseStartFrame):
+            # Begin aggregating a new LLM response
             self._processing_response = True
-            self._classification_in_flight = True
             self._response_buffer = ""
 
         elif isinstance(frame, LLMFullResponseEndFrame):
-            self._classification_in_flight = False
+            # Complete response received - make classification decision
             if self._processing_response and not self._decision_made:
                 await self._process_classification(self._response_buffer.strip())
             self._processing_response = False
             self._response_buffer = ""
 
         elif isinstance(frame, LLMTextFrame) and self._processing_response:
+            # Accumulate text tokens from the streaming LLM response
             self._response_buffer += frame.text
 
         else:
+            # Pass all non-LLM frames through
+            # Blocking LLM frames prevents interference with the downstream LLM
             await self.push_frame(frame, direction)
-
-    async def _finalize_conversation(self, *, recovered: bool):
-        """Transition into terminal CONVERSATION state (caller must hold _state_lock)."""
-        self._cancel_recovery_timers()
-        self._state = ClassifierState.CONVERSATION
-        logger.info(
-            f"{self}: CONVERSATION detected"
-            + (" (recovered from VOICEMAIL_PENDING)" if recovered else "")
-        )
-        await self._gate_notifier.notify()
-        await self._conversation_notifier.notify()
-        if recovered:
-            await self._call_event_handler("on_voicemail_recovered")
-        await self._call_event_handler("on_conversation_detected")
-
-    async def _finalize_voicemail(self, *, reason: str):
-        """Transition into terminal VOICEMAIL_CONFIRMED state (caller must hold _state_lock)."""
-        self._cancel_recovery_timers()
-        self._state = ClassifierState.VOICEMAIL_CONFIRMED
-        logger.info(f"{self}: VOICEMAIL confirmed ({reason})")
-        await self._gate_notifier.notify()
-        await self._voicemail_notifier.notify()
-        await self.broadcast_interruption()
-        await self._call_event_handler("on_voicemail_detected")
-
-    def _schedule_recovery_timers(self):
-        loop = asyncio.get_running_loop()
-        self._grace_timer = loop.call_later(
-            self._recovery_grace_secs,
-            lambda: asyncio.create_task(self._on_grace_timer()),
-        )
-        self._hard_cap_timer = loop.call_later(
-            self._hard_cap_secs,
-            lambda: asyncio.create_task(self._on_hard_cap_timer()),
-        )
-
-    async def _on_grace_timer(self):
-        async with self._state_lock:
-            self._grace_timer = None
-            if self._cancelled or self._state != ClassifierState.VOICEMAIL_PENDING:
-                return
-            if self._user_speaking or self._classification_in_flight:
-                self._grace_expired_waiting_turn = True
-                logger.debug(
-                    f"{self}: Grace timer elapsed while speech/classification in flight; deferring"
-                )
-                return
-            await self._finalize_voicemail(reason="grace_window_expired")
-
-    async def _on_hard_cap_timer(self):
-        async with self._state_lock:
-            self._hard_cap_timer = None
-            if self._cancelled or self._state != ClassifierState.VOICEMAIL_PENDING:
-                return
-            await self._finalize_voicemail(reason="hard_cap_expired")
 
     async def _process_classification(self, full_response: str):
         """Process the complete LLM classification response and trigger actions."""
+        if self._decision_made:
+            return
+
         response = full_response.upper()
         logger.debug(f"{self}: Classifying response: '{full_response}'")
 
-        async with self._state_lock:
-            if self._cancelled or self._decision_made:
-                return
+        if "CONVERSATION" in response:
+            # Human answered - continue normal conversation flow
+            self._decision_made = True
+            logger.info(f"{self}: CONVERSATION detected")
+            await self._gate_notifier.notify()  # Close the classifier gate
+            await self._conversation_notifier.notify()  # Release buffered TTS frames
+            await self._call_event_handler("on_conversation_detected")
 
-            if "CONVERSATION" in response:
-                recovered = self._state == ClassifierState.VOICEMAIL_PENDING
-                await self._finalize_conversation(recovered=recovered)
-                return
+        elif "VOICEMAIL" in response:
+            # Voicemail detected - trigger voicemail handling
+            self._decision_made = True
+            self._voicemail_detected = True
+            logger.info(f"{self}: VOICEMAIL detected")
+            await self._gate_notifier.notify()  # Close the classifier gate
+            await self._voicemail_notifier.notify()  # Clear buffered TTS frames
 
-            if "VOICEMAIL" in response:
-                if self._state == ClassifierState.UNDECIDED:
-                    if self._recovery_grace_secs <= 0.0:
-                        await self._finalize_voicemail(reason="immediate")
-                        return
+            # Interrupt the current pipeline to stop any ongoing processing
+            await self.broadcast_interruption()
 
-                    # Enter VOICEMAIL_PENDING grace window
-                    self._state = ClassifierState.VOICEMAIL_PENDING
-                    self._recheck_count = 0
-                    self._grace_expired_waiting_turn = False
-                    if self._context is not None:
-                        self._context.set_messages([])
-                    logger.info(
-                        f"{self}: VOICEMAIL_PENDING entered (grace={self._recovery_grace_secs}s, "
-                        f"hard_cap={self._hard_cap_secs}s)"
-                    )
-                    self._schedule_recovery_timers()
-                    await self._call_event_handler("on_voicemail_pending")
-                    return
+            # Immediately trigger the voicemail event handler
+            await self._call_event_handler("on_voicemail_detected")
 
-                # Already in VOICEMAIL_PENDING: re-check came back VOICEMAIL
-                self._recheck_count += 1
-                if self._grace_expired_waiting_turn or self._recheck_count >= self._max_recovery_rechecks:
-                    await self._finalize_voicemail(
-                        reason=f"recheck_confirmed_{self._recheck_count}"
-                    )
-                elif self._context is not None:
-                    self._context.set_messages([])
-                return
-
-            # Non-classification response (e.g. interrupted): if grace expired while waiting, finalize
+        else:
+            # This can happen if the LLM is interrupted before completing the response
             logger.debug(f"{self}: No classification found: '{full_response}'")
-            if self._state == ClassifierState.VOICEMAIL_PENDING and self._grace_expired_waiting_turn:
-                await self._finalize_voicemail(reason="grace_expired_no_classification")
 
 
 class TTSGate(FrameProcessor):
@@ -830,8 +705,6 @@ TIE-BREAKER RULE:
         llm: LLMService,
         custom_system_prompt: str | None = None,
         long_speech_timeout: float | None = None,
-        recovery_grace_secs: float = 0.0,
-        max_recovery_rechecks: int = 2,
     ):
         """Initialize the voicemail detector with classification and buffering components.
 
@@ -885,9 +758,6 @@ TIE-BREAKER RULE:
             gate_notifier=self._gate_notifier,
             conversation_notifier=self._conversation_notifier,
             voicemail_notifier=self._voicemail_notifier,
-            context=self._context,
-            recovery_grace_secs=recovery_grace_secs,
-            max_recovery_rechecks=max_recovery_rechecks,
         )
         self._voicemail_gate = TTSGate(self._conversation_notifier, self._voicemail_notifier)
         self._llm_gate = LLMGate(self._conversation_notifier, self._voicemail_notifier)
@@ -899,7 +769,6 @@ TIE-BREAKER RULE:
                 timeout_secs=long_speech_timeout,
                 context=self._context,
                 gate_notifier=self._gate_notifier,
-                close_gate_on_timeout=(float(recovery_grace_secs or 0.0) <= 0.0),
             )
 
         # Build classification branch
@@ -924,10 +793,8 @@ TIE-BREAKER RULE:
             classification_pipeline,
         )
 
-        # Register the voicemail events after super().__init__()
+        # Register the voicemail detected event after super().__init__()
         self._register_event_handler("on_voicemail_detected")
-        self._register_event_handler("on_voicemail_pending")
-        self._register_event_handler("on_voicemail_recovered")
 
     def _validate_prompt(self, prompt: str) -> None:
         """Validate custom prompt contains required response format instructions.
@@ -992,12 +859,7 @@ TIE-BREAKER RULE:
             event_name: The name of the event to handle.
             handler: The function to call when the event occurs.
         """
-        if event_name in (
-            "on_conversation_detected",
-            "on_voicemail_detected",
-            "on_voicemail_pending",
-            "on_voicemail_recovered",
-        ):
+        if event_name in ("on_conversation_detected", "on_voicemail_detected"):
             self._classification_processor.add_event_handler(event_name, handler)
         else:
             super().add_event_handler(event_name, handler)
@@ -1017,31 +879,12 @@ class FirstTurnSpeechMonitor(FrameProcessor):
     ``InterimTranscriptionFrame`` s are pushed during speech pauses.
     """
 
-    def __init__(
-        self,
-        *,
-        timeout_secs: float,
-        context: LLMContext,
-        gate_notifier: BaseNotifier,
-        close_gate_on_timeout: bool = True,
-    ):
-        """Initialize the first turn speech monitor.
-
-        Args:
-            timeout_secs: Duration in seconds of continuous first-turn speech
-                before classification is triggered.
-            context: The classifier LLM context to inject the transcript into.
-            gate_notifier: Notifier to close the ClassifierGate after triggering
-                early classification, preventing subsequent LLM calls.
-            close_gate_on_timeout: Whether to close ClassifierGate on timeout.
-                False when voicemail recovery grace window is active so new
-                utterances can still be re-evaluated.
-        """
+    def __init__(self, *, timeout_secs: float, context: LLMContext, gate_notifier: BaseNotifier):
+        """Initialize the first turn speech monitor."""
         super().__init__()
         self._timeout_secs = timeout_secs
         self._context = context
         self._gate_notifier = gate_notifier
-        self._close_gate_on_timeout = close_gate_on_timeout
         self._is_first_turn = True
         self._final_transcripts: list[str] = []
         self._latest_interim = ""
@@ -1111,9 +954,9 @@ class FirstTurnSpeechMonitor(FrameProcessor):
                 f"{self}: First turn exceeded {self._timeout_secs}s, "
                 f"triggering classification with: {transcript!r}"
             )
-            # Close the classifier gate only when recovery grace window is disabled
-            if self._close_gate_on_timeout:
-                await self._gate_notifier.notify()
+            # Close the classifier gate to prevent subsequent UserStoppedSpeaking
+            # from triggering another classification LLM call
+            await self._gate_notifier.notify()
 
             # Inject transcript into classifier context and trigger LLM
             self._context.add_message({"role": "user", "content": transcript})
