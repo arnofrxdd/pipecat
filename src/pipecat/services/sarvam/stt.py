@@ -22,12 +22,16 @@ from loguru import logger
 from pydantic import BaseModel
 
 from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
     CancelFrame,
     EndFrame,
     ErrorFrame,
     Frame,
     InterimTranscriptionFrame,
+    InterruptionFrame,
     StartFrame,
+    StopFrame,
     TranscriptionFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
@@ -341,6 +345,9 @@ class SarvamSTTService(STTService):
         ttfs_p99_latency: float | None = SARVAM_TTFS_P99,
         keepalive_timeout: float | None = None,
         keepalive_interval: float = 5.0,
+        mid_speech_flush_interval_secs: float = 0.0,
+        mid_speech_flush_min_words: int = 2,
+        max_mid_speech_flushes: int = 3,
         **kwargs,
     ):
         """Initialize the Sarvam STT service.
@@ -474,6 +481,17 @@ class SarvamSTTService(STTService):
         if sample_rate:
             self._sample_rate = sample_rate
 
+        self._mid_speech_flush_interval_secs = max(0.0, float(mid_speech_flush_interval_secs or 0.0))
+        self._mid_speech_flush_min_words = max(1, int(mid_speech_flush_min_words or 2))
+        self._max_mid_speech_flushes = max(1, int(max_mid_speech_flushes or 3))
+        self._bot_speaking = False
+        self._user_speaking = False
+        self._mid_speech_flush_task: asyncio.Task | None = None
+        self._flush_lock = asyncio.Lock()
+        self._has_audio_since_flush = False
+        self._barge_in_pending_text = ""
+        self._barge_in_language: Language | None = None
+
         self._api_key = api_key
 
         # Init-only connection config (not runtime-updatable)
@@ -564,25 +582,116 @@ class SarvamSTTService(STTService):
         """
         return True
 
+    def _should_use_mid_speech_flush(self) -> bool:
+        return (
+            self._mid_speech_flush_interval_secs > 0.0
+            and not self._is_realtime_active
+            and not self._settings.vad_signals
+        )
+
+    def _cancel_mid_speech_flush_task(self):
+        if self._mid_speech_flush_task and not self._mid_speech_flush_task.done():
+            self._mid_speech_flush_task.cancel()
+        self._mid_speech_flush_task = None
+
+    def _maybe_start_mid_speech_flush_task(self):
+        if (
+            self._should_use_mid_speech_flush()
+            and self._bot_speaking
+            and self._user_speaking
+            and self._socket_client is not None
+            and (self._mid_speech_flush_task is None or self._mid_speech_flush_task.done())
+        ):
+            self._mid_speech_flush_task = asyncio.create_task(self._mid_speech_flush_loop())
+
+    async def _flush_non_realtime_locked(self, *, require_audio: bool = False):
+        async with self._flush_lock:
+            if not self._socket_client or self._is_realtime_active:
+                return
+            if require_audio and not self._has_audio_since_flush:
+                return
+            await self._socket_client.flush()
+            self._has_audio_since_flush = False
+
+    async def _mid_speech_flush_loop(self):
+        try:
+            for _ in range(self._max_mid_speech_flushes):
+                await asyncio.sleep(self._mid_speech_flush_interval_secs)
+                if not (
+                    self._should_use_mid_speech_flush()
+                    and self._bot_speaking
+                    and self._user_speaking
+                    and self._socket_client
+                ):
+                    break
+                try:
+                    await self._flush_non_realtime_locked(require_audio=True)
+                except Exception as e:
+                    logger.debug(f"Sarvam mid-speech flush skipped ({e})")
+                    break
+        except asyncio.CancelledError:
+            return
+        finally:
+            self._mid_speech_flush_task = None
+
+    async def _emit_pending_barge_in_text(self):
+        pending = self._barge_in_pending_text.strip()
+        if not pending:
+            return
+        lang = self._barge_in_language
+        self._barge_in_pending_text = ""
+        self._barge_in_language = None
+        await self._handle_transcription(pending, True, lang)
+        await self.emit_stt_usage_metrics()
+        await self.push_frame(
+            TranscriptionFrame(
+                pending,
+                self._user_id,
+                time_now_iso8601(),
+                lang,
+                finalized=True,
+            )
+        )
+
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process incoming frames.
 
         Handles VAD frames for TTFB tracking when using Pipecat's VAD
-        instead of Sarvam's built-in VAD.
+        instead of Sarvam's built-in VAD, plus optional mid-speech flushes
+        for non-realtime models when min_words interruption is active.
         """
         await super().process_frame(frame, direction)
+
+        if isinstance(frame, BotStartedSpeakingFrame):
+            self._bot_speaking = True
+            self._maybe_start_mid_speech_flush_task()
+        elif isinstance(frame, BotStoppedSpeakingFrame):
+            self._bot_speaking = False
+            self._cancel_mid_speech_flush_task()
+            if not self._user_speaking and self._barge_in_pending_text:
+                await self._emit_pending_barge_in_text()
+        elif isinstance(frame, InterruptionFrame):
+            self._cancel_mid_speech_flush_task()
+        elif isinstance(frame, (CancelFrame, EndFrame, StopFrame)):
+            self._cancel_mid_speech_flush_task()
+            self._barge_in_pending_text = ""
+            self._barge_in_language = None
 
         # Only handle VAD frames when not using Sarvam's VAD signals
         if not self._settings.vad_signals:
             if isinstance(frame, (VADUserStartedSpeakingFrame, UserStartedSpeakingFrame)):
+                self._user_speaking = True
                 await self._start_metrics()
+                self._maybe_start_mid_speech_flush_task()
             elif isinstance(frame, (VADUserStoppedSpeakingFrame, UserStoppedSpeakingFrame)):
+                self._user_speaking = False
+                self._cancel_mid_speech_flush_task()
                 if self._socket_client:
                     if self._is_realtime_active:
                         from sarvamai.types.realtime_flush import RealtimeFlush
                         await self._socket_client.send_realtime_flush(RealtimeFlush())
                     else:
-                        await self._socket_client.flush()
+                        await self._flush_non_realtime_locked()
 
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
         """Apply a settings delta, validate, sync state, and reconnect.
@@ -840,6 +949,8 @@ class SarvamSTTService(STTService):
 
         try:
             await self._send_audio_payload(audio)
+            if audio:
+                self._has_audio_since_flush = True
         except Exception as e:
             if self._closing:
                 yield None
@@ -1084,9 +1195,18 @@ class SarvamSTTService(STTService):
             self._websocket_context = None
             await self.push_error(error_msg=f"Failed to connect to Sarvam: {e}", exception=e)
 
+    async def cleanup(self):
+        """Cancel any active mid-speech flush task on processor cleanup."""
+        self._cancel_mid_speech_flush_task()
+        self._barge_in_pending_text = ""
+        self._barge_in_language = None
+        await super().cleanup()
+
     async def _disconnect(self):
         """Disconnect from Sarvam WebSocket API using SDK."""
         self._needs_wav_header = True
+        self._cancel_mid_speech_flush_task()
+        self._has_audio_since_flush = False
         await self._cancel_keepalive_task()
 
         if self._receive_task:
@@ -1235,22 +1355,34 @@ class SarvamSTTService(STTService):
                 # Emit utterance end event
                 await self._call_event_handler("on_utterance_end")
 
-                if transcript and transcript.strip():
-                    # Record tracing for this transcription event
-                    await self._handle_transcription(transcript, True, language)
-                    # Report usage before the transcription frame so tracing
-                    # can attach it to the STT span the frame closes.
-                    await self.emit_stt_usage_metrics()
-                    await self.push_frame(
-                        TranscriptionFrame(
-                            transcript,
-                            self._user_id,
-                            time_now_iso8601(),
-                            language,
-                            result=(message.dict() if hasattr(message, "dict") else str(message)),
-                            finalized=True,
+                combined = f"{self._barge_in_pending_text} {transcript or ''}".strip()
+                if combined:
+                    if (
+                        self._should_use_mid_speech_flush()
+                        and self._bot_speaking
+                        and self._user_speaking
+                        and len(combined.split()) < self._mid_speech_flush_min_words
+                    ):
+                        self._barge_in_pending_text = combined
+                        self._barge_in_language = language
+                    else:
+                        self._barge_in_pending_text = ""
+                        self._barge_in_language = None
+                        # Record tracing for this transcription event
+                        await self._handle_transcription(combined, True, language)
+                        # Report usage before the transcription frame so tracing
+                        # can attach it to the STT span the frame closes.
+                        await self.emit_stt_usage_metrics()
+                        await self.push_frame(
+                            TranscriptionFrame(
+                                combined,
+                                self._user_id,
+                                time_now_iso8601(),
+                                language,
+                                result=(message.dict() if hasattr(message, "dict") else str(message)),
+                                finalized=True,
+                            )
                         )
-                    )
 
                 await self.stop_processing_metrics()
 
