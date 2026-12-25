@@ -204,6 +204,229 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, ProcessFrameResult.STOP)
         self.assertTrue(should_start)
 
+    async def test_require_vad_blocks_streaming_noise_while_bot_speaking(self):
+        """When require_vad_for_interruption=True, unapproved STT frames never interrupt."""
+        strategy = MinWordsUserTurnStartStrategy(
+            min_words=2,
+            allow_transcription_fallback=False,
+            require_vad_for_interruption=True,
+        )
+
+        starts = 0
+        resets = 0
+
+        @strategy.event_handler("on_user_turn_started")
+        async def on_user_turn_started(strategy, params):
+            nonlocal starts
+            starts += 1
+
+        @strategy.event_handler("on_reset_aggregation")
+        async def on_reset_aggregation(strategy):
+            nonlocal resets
+            resets += 1
+
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        res1 = await strategy.process_frame(
+            InterimTranscriptionFrame(text="hello how are you", user_id="user", timestamp="")
+        )
+        res2 = await strategy.process_frame(
+            TranscriptionFrame(text="background tv chatter", user_id="user", timestamp="")
+        )
+
+        self.assertEqual(res1, ProcessFrameResult.CONTINUE)
+        self.assertEqual(res2, ProcessFrameResult.CONTINUE)
+        self.assertEqual(starts, 0)
+        self.assertEqual(resets, 0)
+
+    async def test_require_vad_allows_batch_stt_after_vad_stopped(self):
+        """Batch STT final transcript arriving after VADUserStoppedSpeakingFrame still interrupts."""
+        strategy = MinWordsUserTurnStartStrategy(
+            min_words=2,
+            allow_transcription_fallback=False,
+            require_vad_for_interruption=True,
+        )
+
+        starts = 0
+
+        @strategy.event_handler("on_user_turn_started")
+        async def on_user_turn_started(strategy, params):
+            nonlocal starts
+            starts += 1
+
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStartedSpeakingFrame(timestamp=1.0, start_secs=0.0))
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(timestamp=2.0, stop_secs=0.5))
+
+        res = await strategy.process_frame(
+            TranscriptionFrame(text="Wait one second", user_id="user", timestamp="")
+        )
+        self.assertEqual(res, ProcessFrameResult.STOP)
+        self.assertEqual(starts, 1)
+
+    async def test_require_vad_blocks_stale_pre_bot_transcript(self):
+        """BotStartedSpeakingFrame resets prior state so stale transcripts cannot interrupt."""
+        strategy = MinWordsUserTurnStartStrategy(
+            min_words=2,
+            allow_transcription_fallback=False,
+            require_vad_for_interruption=True,
+        )
+
+        starts = 0
+
+        @strategy.event_handler("on_user_turn_started")
+        async def on_user_turn_started(strategy, params):
+            nonlocal starts
+            starts += 1
+
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        res = await strategy.process_frame(
+            TranscriptionFrame(text="stale pre bot words", user_id="user", timestamp="")
+        )
+        self.assertEqual(res, ProcessFrameResult.CONTINUE)
+        self.assertEqual(starts, 0)
+
+    async def test_require_vad_resets_after_failed_final_cough_but_keeps_open_vad(self):
+        """A failed final 1-word cough consumes VAD approval; open VAD keeps it."""
+        strategy = MinWordsUserTurnStartStrategy(
+            min_words=3,
+            allow_transcription_fallback=False,
+            require_vad_for_interruption=True,
+        )
+
+        starts = 0
+
+        @strategy.event_handler("on_user_turn_started")
+        async def on_user_turn_started(strategy, params):
+            nonlocal starts
+            starts += 1
+
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStartedSpeakingFrame(timestamp=1.0, start_secs=0.0))
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(timestamp=1.3, stop_secs=0.3))
+        # Final 1-word cough fails min_words=3 while VAD is closed -> consumes approval
+        await strategy.process_frame(TranscriptionFrame(text="uh", user_id="user", timestamp=""))
+        # Later unapproved noise must be blocked
+        res = await strategy.process_frame(
+            TranscriptionFrame(text="four unapproved noise words", user_id="user", timestamp="")
+        )
+        self.assertEqual(res, ProcessFrameResult.CONTINUE)
+        self.assertEqual(starts, 0)
+
+        # Now user speaks continuously while VAD stays open: interim < 3, then final >= 3
+        await strategy.process_frame(VADUserStartedSpeakingFrame(timestamp=3.0, start_secs=0.0))
+        await strategy.process_frame(
+            InterimTranscriptionFrame(text="Wait", user_id="user", timestamp="")
+        )
+        res2 = await strategy.process_frame(
+            TranscriptionFrame(text="Wait hold on", user_id="user", timestamp="")
+        )
+        self.assertEqual(res2, ProcessFrameResult.STOP)
+        self.assertEqual(starts, 1)
+
+    async def test_require_vad_min_words_one_requires_both_vad_and_word(self):
+        """With min_words=1, raw VAD alone and unapproved STT alone both do not interrupt."""
+        strategy = MinWordsUserTurnStartStrategy(
+            min_words=1,
+            allow_transcription_fallback=False,
+            require_vad_for_interruption=True,
+        )
+
+        starts = 0
+
+        @strategy.event_handler("on_user_turn_started")
+        async def on_user_turn_started(strategy, params):
+            nonlocal starts
+            starts += 1
+
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        # Unapproved 1-word STT -> blocked
+        await strategy.process_frame(TranscriptionFrame(text="noise", user_id="user", timestamp=""))
+        self.assertEqual(starts, 0)
+
+        # Raw VAD alone -> waits for at least 1 word
+        await strategy.process_frame(VADUserStartedSpeakingFrame(timestamp=1.0, start_secs=0.0))
+        self.assertEqual(starts, 0)
+
+        # 1 real word after VAD approval -> interrupts
+        res = await strategy.process_frame(
+            TranscriptionFrame(text="Wait", user_id="user", timestamp="")
+        )
+        self.assertEqual(res, ProcessFrameResult.STOP)
+        self.assertEqual(starts, 1)
+
+    async def test_require_vad_bot_stopped_handoff_for_inflight_batch(self):
+        """BotStoppedSpeakingFrame hands off if VAD approved speech whose batch STT is in flight."""
+        strategy = MinWordsUserTurnStartStrategy(
+            min_words=2,
+            allow_transcription_fallback=False,
+            require_vad_for_interruption=True,
+        )
+
+        starts = 0
+
+        @strategy.event_handler("on_user_turn_started")
+        async def on_user_turn_started(strategy, params):
+            nonlocal starts
+            starts += 1
+
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStartedSpeakingFrame(timestamp=1.0, start_secs=0.0))
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(timestamp=1.5, stop_secs=0.3))
+
+        res = await strategy.process_frame(BotStoppedSpeakingFrame())
+        self.assertEqual(res, ProcessFrameResult.STOP)
+        self.assertEqual(starts, 1)
+
+    async def test_require_vad_user_mute_clears_approval(self):
+        """UserMuteStartedFrame clears both VAD speaking and approval state."""
+        strategy = MinWordsUserTurnStartStrategy(
+            min_words=2,
+            allow_transcription_fallback=False,
+            require_vad_for_interruption=True,
+        )
+
+        starts = 0
+
+        @strategy.event_handler("on_user_turn_started")
+        async def on_user_turn_started(strategy, params):
+            nonlocal starts
+            starts += 1
+
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStartedSpeakingFrame(timestamp=1.0, start_secs=0.0))
+        await strategy.process_frame(UserMuteStartedFrame())
+
+        res = await strategy.process_frame(
+            TranscriptionFrame(text="should be blocked", user_id="user", timestamp="")
+        )
+        self.assertEqual(res, ProcessFrameResult.CONTINUE)
+        self.assertEqual(starts, 0)
+
+    async def test_require_vad_duplicate_bot_started_preserves_active_vad(self):
+        """Duplicate BotStartedSpeakingFrame preserves approval if VAD is actively open."""
+        strategy = MinWordsUserTurnStartStrategy(
+            min_words=2,
+            allow_transcription_fallback=False,
+            require_vad_for_interruption=True,
+        )
+
+        starts = 0
+
+        @strategy.event_handler("on_user_turn_started")
+        async def on_user_turn_started(strategy, params):
+            nonlocal starts
+            starts += 1
+
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStartedSpeakingFrame(timestamp=1.0, start_secs=0.0))
+        await strategy.process_frame(BotStartedSpeakingFrame())
+
+        res = await strategy.process_frame(
+            TranscriptionFrame(text="Wait stop", user_id="user", timestamp="")
+        )
+        self.assertEqual(res, ProcessFrameResult.STOP)
+        self.assertEqual(starts, 1)
+
     async def test_active_turn_does_not_reset_aggregation_when_fallback_disabled(self):
         """Transcriptions when bot is silent must not reset aggregation."""
         strategy = MinWordsUserTurnStartStrategy(

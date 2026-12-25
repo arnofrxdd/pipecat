@@ -37,6 +37,7 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         min_words: int,
         use_interim: bool = True,
         allow_transcription_fallback: bool = True,
+        require_vad_for_interruption: bool = False,
         **kwargs,
     ):
         """Initialize the minimum words bot turn start strategy.
@@ -48,24 +49,30 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
                 earlier detection.
             allow_transcription_fallback: When True, transcriptions can start
                 the turn when the bot is silent even if VAD missed it.
+            require_vad_for_interruption: When True, transcriptions during bot
+                speech can only interrupt if VAD approved speech activity for
+                that utterance (e.g. Smart Asymmetric VAD gate).
             **kwargs: Additional keyword arguments.
         """
         super().__init__(**kwargs)
         self._min_words = min_words
         self._use_interim = use_interim
         self._allow_transcription_fallback = allow_transcription_fallback
+        self._require_vad_for_interruption = require_vad_for_interruption
         self._bot_speaking = False
         self._vad_speaking = False
+        self._vad_approved_during_bot = False
 
     async def handle_user_turn_started(self):
         """Ready the strategy for a new user turn.
 
-        Clears the bot-speaking and VAD-speaking flags so the next turn's word
-        counting starts from the single-word interruption threshold and does not
-        retroactively re-trigger on a subsequent BotStoppedSpeakingFrame.
+        Clears the bot-speaking, VAD-speaking, and VAD-approval flags so the
+        next turn's word counting starts clean and does not retroactively
+        re-trigger on a subsequent BotStoppedSpeakingFrame.
         """
         self._bot_speaking = False
         self._vad_speaking = False
+        self._vad_approved_during_bot = False
 
     async def process_frame(self, frame: Frame) -> ProcessFrameResult:
         """Process an incoming frame to detect the start of a user turn.
@@ -85,13 +92,18 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
             return await self._handle_bot_stopped_speaking(frame)
         elif isinstance(frame, VADUserStartedSpeakingFrame):
             self._vad_speaking = True
-            # When bot is silent, any voice starts the user turn immediately (0ms delay),
-            # allowing downstream turn analyzers to track the turn from speech onset.
-            if not self._bot_speaking:
+            if self._bot_speaking:
+                self._vad_approved_during_bot = True
+            else:
+                # When bot is silent, any voice starts the user turn immediately (0ms delay),
+                # allowing downstream turn analyzers to track the turn from speech onset.
                 await self.trigger_user_turn_started()
                 return ProcessFrameResult.STOP
-        elif isinstance(frame, (VADUserStoppedSpeakingFrame, UserMuteStartedFrame)):
+        elif isinstance(frame, VADUserStoppedSpeakingFrame):
             self._vad_speaking = False
+        elif isinstance(frame, UserMuteStartedFrame):
+            self._vad_speaking = False
+            self._vad_approved_during_bot = False
         elif isinstance(frame, TranscriptionFrame):
             return await self._handle_transcription(frame)
         elif isinstance(frame, InterimTranscriptionFrame) and self._use_interim:
@@ -108,6 +120,7 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
             frame: The frame to be processed.
         """
         self._bot_speaking = True
+        self._vad_approved_during_bot = self._vad_speaking
 
     async def _handle_bot_stopped_speaking(
         self, frame: BotStoppedSpeakingFrame
@@ -115,8 +128,9 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         """Handle bot stopped speaking frame.
 
         If the user is already actively speaking (e.g. started during the
-        output transport's stop-tail window), immediately hand off to start the
-        user turn instead of dropping the VAD start event.
+        output transport's stop-tail window) or VAD approved speech whose batch
+        STT transcript is still in flight, immediately hand off to start the
+        user turn instead of dropping the event.
 
         Args:
             frame: The frame to be processed.
@@ -125,7 +139,11 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
             STOP if a retroactive turn start was triggered, CONTINUE otherwise.
         """
         self._bot_speaking = False
-        if self._vad_speaking:
+        should_handoff = self._vad_speaking or (
+            self._require_vad_for_interruption and self._vad_approved_during_bot
+        )
+        self._vad_approved_during_bot = False
+        if should_handoff:
             await self.trigger_user_turn_started()
             return ProcessFrameResult.STOP
         return ProcessFrameResult.CONTINUE
@@ -148,6 +166,15 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
             # resetting would wipe the in-progress user transcription.
             return ProcessFrameResult.CONTINUE
 
+        if (
+            self._bot_speaking
+            and self._require_vad_for_interruption
+            and not self._vad_approved_during_bot
+        ):
+            # Asymmetric / strict VAD gate: block STT hallucinations or background
+            # chatter during bot speech when VAD never approved speech activity.
+            return ProcessFrameResult.CONTINUE
+
         min_words = self._min_words if self._bot_speaking else 1
 
         word_count = len(frame.text.split())
@@ -162,6 +189,10 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         if should_trigger:
             await self.trigger_user_turn_started()
             return ProcessFrameResult.STOP
+        if self._bot_speaking and not is_interim and not self._vad_speaking:
+            # Final utterance failed min_words after VAD closed; consume the
+            # approval so later unapproved noise cannot hijack it.
+            self._vad_approved_during_bot = False
         await self.trigger_reset_aggregation()
 
         return ProcessFrameResult.CONTINUE
