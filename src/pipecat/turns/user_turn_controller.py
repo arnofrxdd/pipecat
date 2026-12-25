@@ -114,6 +114,15 @@ class UserTurnController(BaseObject):
         """The currently active user turn strategies."""
         return self._user_turn_strategies
 
+    @property
+    def user_turn_stop_timeout(self) -> float:
+        """Watchdog timeout before force-closing a stalled user turn."""
+        return self._user_turn_stop_timeout
+
+    @user_turn_stop_timeout.setter
+    def user_turn_stop_timeout(self, value: float) -> None:
+        self._user_turn_stop_timeout = max(0.5, float(value or 0.5))
+
     async def setup(self, task_manager: BaseTaskManager):
         """Initialize the controller with the given task manager.
 

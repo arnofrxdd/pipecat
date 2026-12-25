@@ -760,6 +760,11 @@ class LLMUserAggregator(LLMContextAggregator):
             self._vad_controller.add_event_handler("on_push_frame", self._on_push_frame)
             self._vad_controller.add_event_handler("on_broadcast_frame", self._on_broadcast_frame)
 
+    @property
+    def user_turn_controller(self) -> UserTurnController:
+        """The user turn controller managing start/stop strategies and watchdog."""
+        return self._user_turn_controller
+
     async def cleanup(self):
         """Release this aggregator's resources at teardown."""
         await super().cleanup()

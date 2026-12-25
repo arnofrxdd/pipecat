@@ -89,6 +89,15 @@ class SpeechTimeoutUserTurnStopStrategy(BaseUserTurnStopStrategy):
         self._stt_wait_done: bool = False
 
     @property
+    def user_speech_timeout(self) -> float:
+        """Silence debounce duration after speech before ending a turn."""
+        return self._user_speech_timeout
+
+    @user_speech_timeout.setter
+    def user_speech_timeout(self, value: float) -> None:
+        self._user_speech_timeout = max(0.0, float(value or 0.0))
+
+    @property
     def wait_for_transcript(self) -> bool:
         """Whether transcripts gate end-of-turn signalling."""
         return self._wait_for_transcript
