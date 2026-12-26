@@ -96,6 +96,8 @@ class AudioBufferProcessor(FrameProcessor):
         self._bot_turn_audio_buffer = bytearray()
 
         self._recording = False
+        self._committed_audio_bytes = 0
+        self._last_recorded_ms: int | None = None
 
         self._input_resampler = create_stream_resampler()
         self._output_resampler = create_stream_resampler()
@@ -155,6 +157,18 @@ class AudioBufferProcessor(FrameProcessor):
         else:
             return b""
 
+    def recorded_audio_ms(self) -> int | None:
+        """Return the current recorded position in milliseconds on the sample clock."""
+        if self._sample_rate <= 0:
+            return None
+        if not self._recording:
+            return self._last_recorded_ms
+        total_bytes = self._committed_audio_bytes + max(
+            len(self._user_audio_buffer),
+            len(self._bot_audio_buffer),
+        )
+        return int((total_bytes * 1000) / (self._sample_rate * 2))
+
     async def start_recording(self):
         """Start recording audio from both user and bot.
 
@@ -165,6 +179,7 @@ class AudioBufferProcessor(FrameProcessor):
         if self._recording:
             return
         self._recording = True
+        self._last_recorded_ms = None
         self._reset_recording()
         await self._call_event_handler("on_recording_started")
 
@@ -178,6 +193,7 @@ class AudioBufferProcessor(FrameProcessor):
         if not self._recording:
             return
         await self._call_on_audio_data_handler()
+        self._last_recorded_ms = self.recorded_audio_ms()
         self._reset_recording()
         self._recording = False
         await self._call_event_handler("on_recording_stopped")
@@ -415,6 +431,7 @@ class AudioBufferProcessor(FrameProcessor):
     def _reset_recording(self):
         """Reset recording state and buffers."""
         self._reset_all_audio_buffers()
+        self._committed_audio_bytes = 0
         self._last_user_buffer_update_time = None
         self._last_bot_buffer_update_time = None
 
@@ -425,6 +442,10 @@ class AudioBufferProcessor(FrameProcessor):
 
     def _reset_primary_audio_buffers(self):
         """Clear user and bot buffers while preserving turn buffers and timestamps."""
+        self._committed_audio_bytes += max(
+            len(self._user_audio_buffer),
+            len(self._bot_audio_buffer),
+        )
         self._user_audio_buffer = bytearray()
         self._bot_audio_buffer = bytearray()
         now = time.monotonic()
