@@ -98,6 +98,10 @@ class AudioBufferProcessor(FrameProcessor):
         self._recording = False
         self._committed_audio_bytes = 0
         self._last_recorded_ms: int | None = None
+        self._live_audio_cb = None
+        self._live_chunk_bytes = 5120
+        self._live_user_cursor = 0
+        self._live_bot_cursor = 0
 
         self._input_resampler = create_stream_resampler()
         self._output_resampler = create_stream_resampler()
@@ -156,6 +160,44 @@ class AudioBufferProcessor(FrameProcessor):
             )
         else:
             return b""
+
+    def set_live_audio_callback(self, callback, chunk_bytes: int = 5120):
+        """Enable or disable a read-only live mixed-PCM tap without altering recording buffers."""
+        if callback is None:
+            self._live_audio_cb = None
+            return
+        self._live_chunk_bytes = max(320, chunk_bytes - (chunk_bytes % 2))
+        self._live_user_cursor = len(self._user_audio_buffer)
+        self._live_bot_cursor = len(self._bot_audio_buffer)
+        self._live_audio_cb = callback
+
+    def _flush_live_audio(self, *, flush_tail: bool = False):
+        cb = self._live_audio_cb
+        if cb is None:
+            return
+        user_len = len(self._user_audio_buffer)
+        bot_len = len(self._bot_audio_buffer)
+        chunk = self._live_chunk_bytes
+        while True:
+            u_avail = max(0, user_len - self._live_user_cursor)
+            b_avail = max(0, bot_len - self._live_bot_cursor)
+            avail = max(u_avail, b_avail)
+            if avail == 0 or (not flush_tail and avail < chunk):
+                break
+            step = chunk if avail >= chunk else avail
+            u_end = min(user_len, self._live_user_cursor + step)
+            b_end = min(bot_len, self._live_bot_cursor + step)
+            u_slice = bytes(self._user_audio_buffer[self._live_user_cursor : u_end])
+            b_slice = bytes(self._bot_audio_buffer[self._live_bot_cursor : b_end])
+            target = max(len(u_slice), len(b_slice))
+            if len(u_slice) < target:
+                u_slice += b"\x00" * (target - len(u_slice))
+            if len(b_slice) < target:
+                b_slice += b"\x00" * (target - len(b_slice))
+            self._live_user_cursor = u_end
+            self._live_bot_cursor = b_end
+            if target > 0:
+                cb(mix_audio(u_slice, b_slice))
 
     def recorded_audio_ms(self) -> int | None:
         """Return the current recorded position in milliseconds on the sample clock."""
@@ -308,6 +350,9 @@ class AudioBufferProcessor(FrameProcessor):
                 # Add bot audio.
                 self._bot_audio_buffer.extend(resampled)
 
+        if self._live_audio_cb is not None:
+            self._flush_live_audio(flush_tail=False)
+
         if self._buffer_size > 0 and (
             len(self._user_audio_buffer) >= self._buffer_size
             or len(self._bot_audio_buffer) >= self._buffer_size
@@ -442,6 +487,10 @@ class AudioBufferProcessor(FrameProcessor):
 
     def _reset_primary_audio_buffers(self):
         """Clear user and bot buffers while preserving turn buffers and timestamps."""
+        if self._live_audio_cb is not None:
+            self._flush_live_audio(flush_tail=True)
+        self._live_user_cursor = 0
+        self._live_bot_cursor = 0
         self._committed_audio_bytes += max(
             len(self._user_audio_buffer),
             len(self._bot_audio_buffer),
