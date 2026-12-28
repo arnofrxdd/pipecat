@@ -42,6 +42,8 @@ from pipecat.frames.frames import (
     TTSTextFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
 from pipecat.pipeline.parallel_pipeline import ParallelPipeline
 from pipecat.processors.aggregators.llm_context import LLMContext, LLMContextMessage
@@ -224,6 +226,68 @@ class ConversationGate(NotifierGate):
                 detected and the conversation should be blocked.
         """
         super().__init__(voicemail_notifier, worker_name="conversation_gate")
+        self._vad_speaking = False
+        self._speech_activity_event = asyncio.Event()
+        self._cancelled = False
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        """Track user VAD speaking state while enforcing gate filtering."""
+        if isinstance(frame, (VADUserStartedSpeakingFrame, UserStartedSpeakingFrame)):
+            self._vad_speaking = True
+            self._speech_activity_event.set()
+        elif isinstance(frame, (VADUserStoppedSpeakingFrame, UserStoppedSpeakingFrame)):
+            self._vad_speaking = False
+            self._speech_activity_event.set()
+        elif isinstance(frame, (EndFrame, StopFrame)):
+            self._cancelled = True
+            self._speech_activity_event.set()
+        await super().process_frame(frame, direction)
+
+    async def cleanup(self):
+        self._cancelled = True
+        self._speech_activity_event.set()
+        await super().cleanup()
+
+    async def wait_for_mailbox_silence(
+        self,
+        *,
+        tail_secs: float = 1.0,
+        max_wait_secs: float = 12.0,
+    ) -> bool:
+        """Wait for voicemail greeting + trailing beep to finish via Silero VAD.
+
+        Returns True once continuous silence of ``tail_secs`` is observed, or
+        False if ``max_wait_secs`` expires while speech is still active or
+        the pipeline is tearing down.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max_wait_secs
+
+        while not self._cancelled:
+            now = loop.time()
+            remaining = deadline - now
+            if remaining <= 0:
+                return not self._vad_speaking
+
+            if self._vad_speaking:
+                self._speech_activity_event.clear()
+                try:
+                    await asyncio.wait_for(self._speech_activity_event.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    return False
+                continue
+
+            # Currently silent: wait for ``tail_secs`` debounce; reset if speech/beep starts
+            wait_for = min(tail_secs, remaining)
+            self._speech_activity_event.clear()
+            try:
+                await asyncio.wait_for(self._speech_activity_event.wait(), timeout=wait_for)
+                # Activity event fired (either speech started or teardown); loop will re-check
+                continue
+            except asyncio.TimeoutError:
+                return not self._cancelled and not self._vad_speaking
+
+        return False
 
 
 class ClassifierUpstreamGate(FrameProcessor):
@@ -324,16 +388,20 @@ class ClassificationProcessor(FrameProcessor):
         gate_notifier: BaseNotifier,
         conversation_notifier: BaseNotifier,
         voicemail_notifier: BaseNotifier,
+        mailbox_message_mode: bool = False,
     ):
         """Initialize the voicemail processor."""
         super().__init__()
         self._gate_notifier = gate_notifier
         self._conversation_notifier = conversation_notifier
         self._voicemail_notifier = voicemail_notifier
+        self._mailbox_message_mode = mailbox_message_mode
 
         # Register the conversation and voicemail detected events
         self._register_event_handler("on_conversation_detected")
         self._register_event_handler("on_voicemail_detected")
+        self._register_event_handler("on_voicemail_mailbox_detected")
+        self._register_event_handler("on_voicemail_carrier_detected")
 
         # Aggregation state for collecting complete LLM responses
         self._processing_response = False
@@ -381,6 +449,28 @@ class ClassificationProcessor(FrameProcessor):
             await self._conversation_notifier.notify()  # Release buffered TTS frames
             await self._call_event_handler("on_conversation_detected")
 
+        elif self._mailbox_message_mode and "VOICEMAIL_MAILBOX" in response:
+            # Real voicemail mailbox detected - allow waiting for beep & leaving message
+            self._decision_made = True
+            self._voicemail_detected = True
+            logger.info(f"{self}: VOICEMAIL_MAILBOX detected")
+            await self._gate_notifier.notify()
+            await self._voicemail_notifier.notify()
+            await self.broadcast_interruption()
+            await self._call_event_handler("on_voicemail_mailbox_detected")
+
+        elif self._mailbox_message_mode and (
+            "VOICEMAIL_CARRIER" in response or response == "VOICEMAIL"
+        ):
+            # Carrier announcement / IVR detected - hang up immediately
+            self._decision_made = True
+            self._voicemail_detected = True
+            logger.info(f"{self}: VOICEMAIL_CARRIER detected")
+            await self._gate_notifier.notify()
+            await self._voicemail_notifier.notify()
+            await self.broadcast_interruption()
+            await self._call_event_handler("on_voicemail_carrier_detected")
+
         elif "VOICEMAIL" in response:
             # Voicemail detected - trigger voicemail handling
             self._decision_made = True
@@ -394,6 +484,16 @@ class ClassificationProcessor(FrameProcessor):
 
             # Immediately trigger the voicemail event handler
             await self._call_event_handler("on_voicemail_detected")
+
+        elif self._mailbox_message_mode:
+            # Fail-open on unrecognized classifier output so live humans are never dropped
+            self._decision_made = True
+            logger.warning(
+                f"{self}: Unrecognized 3-way classification '{full_response}'; defaulting to CONVERSATION"
+            )
+            await self._gate_notifier.notify()
+            await self._conversation_notifier.notify()
+            await self._call_event_handler("on_conversation_detected")
 
         else:
             # This can happen if the LLM is interrupted before completing the response
@@ -671,6 +771,12 @@ class VoicemailDetector(ParallelPipeline):
 
     CLASSIFIER_RESPONSE_INSTRUCTION = 'Respond with ONLY "CONVERSATION" if a person answered, or "VOICEMAIL" if it\'s voicemail/recording.'
 
+    MAILBOX_CLASSIFIER_RESPONSE_INSTRUCTION = (
+        'Respond with ONLY "CONVERSATION" if a live person answered, '
+        '"VOICEMAIL_MAILBOX" if it is a personal/business voicemail box asking to leave a message after the tone/beep, '
+        'or "VOICEMAIL_CARRIER" if it is a carrier unreachability announcement (switched off, not reachable, busy, out of service) or an IVR menu.'
+    )
+
     DEFAULT_SYSTEM_PROMPT = (
         """You are a voicemail detection classifier for an OUTBOUND calling system. A bot has called a phone number and you need to determine if a live human answered or if the call went to voicemail, an automated recording, or a carrier message.
 
@@ -705,6 +811,7 @@ TIE-BREAKER RULE:
         llm: LLMService,
         custom_system_prompt: str | None = None,
         long_speech_timeout: float | None = None,
+        mailbox_message_mode: bool = False,
     ):
         """Initialize the voicemail detector with classification and buffering components.
 
@@ -723,13 +830,27 @@ TIE-BREAKER RULE:
                 transcripts. Defaults to None (disabled).
         """
         self._classifier_llm = llm
-        self._prompt = (
-            custom_system_prompt if custom_system_prompt is not None else self.DEFAULT_SYSTEM_PROMPT
-        )
+        self._mailbox_message_mode = mailbox_message_mode
+        if custom_system_prompt is not None:
+            self._prompt = custom_system_prompt
+            if mailbox_message_mode and "VOICEMAIL_MAILBOX" not in custom_system_prompt:
+                self._prompt = (
+                    f"{custom_system_prompt.rstrip()}\n\n"
+                    f"{self.MAILBOX_CLASSIFIER_RESPONSE_INSTRUCTION}"
+                )
+        elif mailbox_message_mode:
+            self._prompt = (
+                self.DEFAULT_SYSTEM_PROMPT.replace(
+                    self.CLASSIFIER_RESPONSE_INSTRUCTION,
+                    self.MAILBOX_CLASSIFIER_RESPONSE_INSTRUCTION,
+                )
+            )
+        else:
+            self._prompt = self.DEFAULT_SYSTEM_PROMPT
 
         # Validate custom prompts to ensure they work with the detection logic
         if custom_system_prompt is not None:
-            self._validate_prompt(custom_system_prompt)
+            self._validate_prompt(self._prompt)
 
         # Set the system prompt as LLM system_instruction instead of a context message
         self._classifier_llm._settings.system_instruction = self._prompt
@@ -758,6 +879,7 @@ TIE-BREAKER RULE:
             gate_notifier=self._gate_notifier,
             conversation_notifier=self._conversation_notifier,
             voicemail_notifier=self._voicemail_notifier,
+            mailbox_message_mode=mailbox_message_mode,
         )
         self._voicemail_gate = TTSGate(self._conversation_notifier, self._voicemail_notifier)
         self._llm_gate = LLMGate(self._conversation_notifier, self._voicemail_notifier)
@@ -793,8 +915,10 @@ TIE-BREAKER RULE:
             classification_pipeline,
         )
 
-        # Register the voicemail detected event after super().__init__()
+        # Register the voicemail detected events after super().__init__()
         self._register_event_handler("on_voicemail_detected")
+        self._register_event_handler("on_voicemail_mailbox_detected")
+        self._register_event_handler("on_voicemail_carrier_detected")
 
     def _validate_prompt(self, prompt: str) -> None:
         """Validate custom prompt contains required response format instructions.
@@ -852,6 +976,18 @@ TIE-BREAKER RULE:
         """
         return self._llm_gate
 
+    async def wait_for_mailbox_silence(
+        self,
+        *,
+        tail_secs: float = 1.0,
+        max_wait_secs: float = 12.0,
+    ) -> bool:
+        """Wait for the voicemail greeting + beep to finish via Silero VAD."""
+        return await self._conversation_gate.wait_for_mailbox_silence(
+            tail_secs=tail_secs,
+            max_wait_secs=max_wait_secs,
+        )
+
     def add_event_handler(self, event_name: str, handler):
         """Add an event handler for voicemail detection events.
 
@@ -859,7 +995,12 @@ TIE-BREAKER RULE:
             event_name: The name of the event to handle.
             handler: The function to call when the event occurs.
         """
-        if event_name in ("on_conversation_detected", "on_voicemail_detected"):
+        if event_name in (
+            "on_conversation_detected",
+            "on_voicemail_detected",
+            "on_voicemail_mailbox_detected",
+            "on_voicemail_carrier_detected",
+        ):
             self._classification_processor.add_event_handler(event_name, handler)
         else:
             super().add_event_handler(event_name, handler)
