@@ -13,6 +13,7 @@ LLM processing, and text-to-speech components in conversational AI pipelines.
 
 import asyncio
 import json
+import time
 import warnings
 from abc import abstractmethod
 from collections.abc import Callable
@@ -88,7 +89,11 @@ from pipecat.processors.aggregators.llm_context_summarizer import (
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.stt_latency import DEFAULT_TTFS_P99
 from pipecat.turns.user_idle_controller import UserIdleController
-from pipecat.turns.user_mute import BaseUserMuteStrategy
+from pipecat.turns.user_mute import (
+    BaseUserMuteStrategy,
+    FunctionCallUserMuteStrategy,
+    MuteUntilFirstBotCompleteUserMuteStrategy,
+)
 from pipecat.turns.user_start import (
     BaseUserTurnStartStrategy,
     TranscriptionUserTurnStartStrategy,
@@ -694,6 +699,12 @@ class LLMUserAggregator(LLMContextAggregator):
             )
 
         self._user_is_muted = False
+        self._first_bot_started = False
+        self._first_bot_completed = False
+        self._first_greeting_flushed = False
+        self._first_greeting_buffered_transcriptions: list[tuple[TranscriptionFrame, float]] = []
+        self._last_greeting_muted_vad_ts: float | None = None
+        self._first_greeting_late_stt_until: float | None = None
         self._user_turn_start_timestamp = ""
         # One-shot guard: whether the first realtime LLM service metadata frame
         # has been handled this session — see _handle_llm_service_metadata.
@@ -802,6 +813,18 @@ class LLMUserAggregator(LLMContextAggregator):
             await self.push_frame(frame, direction)
         elif isinstance(frame, TranscriptionFrame):
             if (
+                not self._realtime_service_mode
+                and self._first_greeting_late_stt_until is not None
+                and not self._user_turn_controller.has_active_user_turn
+            ):
+                if time.monotonic() <= self._first_greeting_late_stt_until and frame.text.strip():
+                    self._first_greeting_late_stt_until = None
+                    self._last_greeting_muted_vad_ts = None
+                    await self._user_turn_controller.force_user_turn_start()
+                else:
+                    self._first_greeting_late_stt_until = None
+
+            if (
                 not self._params.allow_transcription_fallback
                 and not self._user_turn_controller.has_active_user_turn
             ):
@@ -841,6 +864,17 @@ class LLMUserAggregator(LLMContextAggregator):
         elif isinstance(frame, FunctionCallsStartedFrame):
             await self.push_frame(frame, direction)
             await self._handle_function_calls_started(frame)
+        elif isinstance(frame, BotStartedSpeakingFrame):
+            if not self._realtime_service_mode:
+                self._first_bot_started = True
+                self._last_greeting_muted_vad_ts = None
+                self._first_greeting_late_stt_until = None
+            await self.push_frame(frame, direction)
+        elif isinstance(frame, InterruptionFrame):
+            self._first_greeting_buffered_transcriptions.clear()
+            self._last_greeting_muted_vad_ts = None
+            self._first_greeting_late_stt_until = None
+            await self.push_frame(frame, direction)
         elif isinstance(frame, ServiceMetadataFrame):
             await self._handle_service_metadata(frame)
             await self.push_frame(frame, direction)
@@ -856,6 +890,16 @@ class LLMUserAggregator(LLMContextAggregator):
             await self._handle_transcription(frame)
 
         await self._user_idle_controller.process_frame(frame)
+
+        if (
+            isinstance(frame, BotStoppedSpeakingFrame)
+            and not self._realtime_service_mode
+            and self._first_bot_completed
+            and not self._first_greeting_flushed
+            and not self._user_is_muted
+        ):
+            self._first_greeting_flushed = True
+            await self._flush_first_greeting_buffered_transcriptions()
 
     async def push_aggregation(self) -> str:
         """Push the current aggregation."""
@@ -886,6 +930,9 @@ class LLMUserAggregator(LLMContextAggregator):
             await s.setup(self.task_manager)
 
     async def _stop(self, frame: EndFrame):
+        self._first_greeting_buffered_transcriptions.clear()
+        self._last_greeting_muted_vad_ts = None
+        self._first_greeting_late_stt_until = None
         if self._realtime_service_mode:
             # Realtime mode: cancel any pending deferred handoff flush
             # and commit trailing user content directly. The
@@ -898,6 +945,9 @@ class LLMUserAggregator(LLMContextAggregator):
         await self._cleanup()
 
     async def _cancel(self, frame: CancelFrame):
+        self._first_greeting_buffered_transcriptions.clear()
+        self._last_greeting_muted_vad_ts = None
+        self._first_greeting_late_stt_until = None
         # See _stop — same realtime-mode vs cascade dispatch.
         if self._realtime_service_mode:
             await self._cancel_realtime_handoff_flush_task()
@@ -1117,6 +1167,28 @@ class LLMUserAggregator(LLMContextAggregator):
 
         if should_mute_frame:
             logger.trace(f"{frame.name} suppressed - user currently muted")
+            if (
+                not self._realtime_service_mode
+                and self._first_bot_started
+                and not self._first_bot_completed
+                and any(
+                    isinstance(s, MuteUntilFirstBotCompleteUserMuteStrategy)
+                    and not s._first_speech_handled
+                    for s in self._params.user_mute_strategies
+                )
+                and not any(
+                    isinstance(s, FunctionCallUserMuteStrategy) and s._function_call_in_progress
+                    for s in self._params.user_mute_strategies
+                )
+            ):
+                if isinstance(frame, (VADUserStartedSpeakingFrame, UserStartedSpeakingFrame)):
+                    self._last_greeting_muted_vad_ts = time.monotonic()
+                elif isinstance(frame, TranscriptionFrame) and frame.text.strip():
+                    self._first_greeting_buffered_transcriptions.append(
+                        (frame, time.monotonic())
+                    )
+                    if len(self._first_greeting_buffered_transcriptions) > 5:
+                        self._first_greeting_buffered_transcriptions.pop(0)
 
         should_mute_next_time = False
         for s in self._params.user_mute_strategies:
@@ -1134,7 +1206,49 @@ class LLMUserAggregator(LLMContextAggregator):
                 await self._call_event_handler("on_user_mute_stopped")
                 await self.broadcast_frame(UserMuteStoppedFrame)
 
+        if (
+            isinstance(frame, BotStoppedSpeakingFrame)
+            and not self._realtime_service_mode
+            and self._first_bot_started
+            and not self._first_bot_completed
+            and any(
+                isinstance(s, MuteUntilFirstBotCompleteUserMuteStrategy)
+                and s._first_speech_handled
+                for s in self._params.user_mute_strategies
+            )
+        ):
+            self._first_bot_completed = True
+            if self._user_is_muted:
+                # Another mute strategy (e.g. shutdown/voicemail or function call)
+                # is still active; discard buffered greeting frames cleanly.
+                self._first_greeting_flushed = True
+                self._first_greeting_buffered_transcriptions.clear()
+                self._last_greeting_muted_vad_ts = None
+                self._first_greeting_late_stt_until = None
+
         return should_mute_frame
+
+    async def _flush_first_greeting_buffered_transcriptions(self):
+        """Flush trailing-edge greeting transcriptions after first bot speech completes."""
+        now = time.monotonic()
+        buffered = [
+            f
+            for f, ts in self._first_greeting_buffered_transcriptions
+            if (now - ts) <= 1.5
+        ]
+        self._first_greeting_buffered_transcriptions.clear()
+
+        if buffered:
+            self._last_greeting_muted_vad_ts = None
+            self._first_greeting_late_stt_until = None
+            await self._user_turn_controller.force_user_turn_start()
+            for f in buffered:
+                await self._handle_transcription(f)
+                await self._user_turn_controller.process_frame(f)
+        elif self._last_greeting_muted_vad_ts is not None:
+            if (now - self._last_greeting_muted_vad_ts) <= 1.5:
+                self._first_greeting_late_stt_until = now + 2.5
+            self._last_greeting_muted_vad_ts = None
 
     async def _handle_llm_run(self, frame: LLMRunFrame):
         await self.push_context_frame()
@@ -1260,6 +1374,8 @@ class LLMUserAggregator(LLMContextAggregator):
 
         self._user_turn_start_timestamp = time_now_iso8601()
         self._full_user_turn_aggregation = None
+        self._last_greeting_muted_vad_ts = None
+        self._first_greeting_late_stt_until = None
 
         if params.enable_user_speaking_frames:
             await self.broadcast_frame(UserStartedSpeakingFrame)

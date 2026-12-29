@@ -163,6 +163,25 @@ class UserTurnController(BaseObject):
         """Whether a user turn is currently active."""
         return self._user_turn
 
+    async def force_user_turn_start(self, *, enable_user_speaking_frames: bool = True):
+        """Force a user turn to start without emitting an interruption.
+
+        Used when flushing buffered trailing-edge greeting transcriptions
+        after ``BotStoppedSpeakingFrame`` unmutes the user, so downstream
+        aggregation and turn-stop strategies treat the utterance as an active
+        user turn even when ``VADUserStartedSpeakingFrame`` was muted.
+        """
+        if self._user_turn:
+            return
+
+        await self._trigger_user_turn_start(
+            None,
+            UserTurnStartedParams(
+                enable_interruptions=False,
+                enable_user_speaking_frames=enable_user_speaking_frames,
+            ),
+        )
+
     async def force_user_turn_stop(self, *, enable_user_speaking_frames: bool = True):
         """Force the current user turn to stop.
 
