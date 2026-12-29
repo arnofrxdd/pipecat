@@ -37,6 +37,7 @@ from pipecat.frames.frames import (
     SystemFrame,
     TranscriptionFrame,
     TTSAudioRawFrame,
+    TTSSpeakFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
     TTSTextFrame,
@@ -241,6 +242,10 @@ class ConversationGate(NotifierGate):
         elif isinstance(frame, (EndFrame, StopFrame)):
             self._cancelled = True
             self._speech_activity_event.set()
+        elif isinstance(frame, TTSSpeakFrame) and not self._gate_opened:
+            await FrameProcessor.process_frame(self, frame, direction)
+            await self.push_frame(frame, direction)
+            return
         await super().process_frame(frame, direction)
 
     async def cleanup(self):
