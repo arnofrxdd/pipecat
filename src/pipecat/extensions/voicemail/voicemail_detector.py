@@ -394,6 +394,8 @@ class ClassificationProcessor(FrameProcessor):
         conversation_notifier: BaseNotifier,
         voicemail_notifier: BaseNotifier,
         mailbox_message_mode: bool = False,
+        llm: LLMService | None = None,
+        context: LLMContext | None = None,
     ):
         """Initialize the voicemail processor."""
         super().__init__()
@@ -401,6 +403,8 @@ class ClassificationProcessor(FrameProcessor):
         self._conversation_notifier = conversation_notifier
         self._voicemail_notifier = voicemail_notifier
         self._mailbox_message_mode = mailbox_message_mode
+        self._llm = llm
+        self._context = context
 
         # Register the conversation and voicemail detected events
         self._register_event_handler("on_conversation_detected")
@@ -464,9 +468,7 @@ class ClassificationProcessor(FrameProcessor):
             await self.broadcast_interruption()
             await self._call_event_handler("on_voicemail_mailbox_detected")
 
-        elif self._mailbox_message_mode and (
-            "VOICEMAIL_CARRIER" in response or response == "VOICEMAIL"
-        ):
+        elif self._mailbox_message_mode and "VOICEMAIL_CARRIER" in response:
             # Carrier announcement / IVR detected - hang up immediately
             self._decision_made = True
             self._voicemail_detected = True
@@ -475,6 +477,21 @@ class ClassificationProcessor(FrameProcessor):
             await self._voicemail_notifier.notify()
             await self.broadcast_interruption()
             await self._call_event_handler("on_voicemail_carrier_detected")
+
+        elif self._mailbox_message_mode and "VOICEMAIL" in response:
+            # 2-way prompt returned "VOICEMAIL"; disambiguate mailbox vs carrier
+            self._decision_made = True
+            self._voicemail_detected = True
+            is_mailbox = await self._classify_mailbox_vs_carrier()
+            await self._gate_notifier.notify()
+            await self._voicemail_notifier.notify()
+            await self.broadcast_interruption()
+            if is_mailbox:
+                logger.info(f"{self}: VOICEMAIL -> VOICEMAIL_MAILBOX detected")
+                await self._call_event_handler("on_voicemail_mailbox_detected")
+            else:
+                logger.info(f"{self}: VOICEMAIL -> VOICEMAIL_CARRIER detected")
+                await self._call_event_handler("on_voicemail_carrier_detected")
 
         elif "VOICEMAIL" in response:
             # Voicemail detected - trigger voicemail handling
@@ -503,6 +520,76 @@ class ClassificationProcessor(FrameProcessor):
         else:
             # This can happen if the LLM is interrupted before completing the response
             logger.debug(f"{self}: No classification found: '{full_response}'")
+
+    _MAILBOX_CUES = (
+        "record your message",
+        "leave a message",
+        "at the tone",
+        "after the tone",
+        "after the beep",
+        "leave your name",
+        "forwarded to voicemail",
+    )
+
+    _MAILBOX_SUBCLASSIFIER_PROMPT = (
+        "Classify this outbound call transcript into EXACTLY ONE label:\n"
+        '- "VOICEMAIL_MAILBOX": A personal or business voicemail box asking to leave or record a message '
+        '(e.g. "please record your message", "leave a message", "at the tone", "after the beep", '
+        '"your call has been forwarded to voicemail... not available at the tone").\n'
+        '- "VOICEMAIL_CARRIER": A carrier unreachability announcement (switched off, not reachable, '
+        "out of service, busy with NO invitation to record a message) or an IVR menu.\n"
+        "TIE-BREAKER: If the message mentions BOTH unavailability AND recording/leaving a message "
+        '(such as "not available at the tone" or "please record your message"), respond "VOICEMAIL_MAILBOX".\n'
+        'Respond with ONLY "VOICEMAIL_MAILBOX" or "VOICEMAIL_CARRIER".'
+    )
+
+    def _extract_transcript_text(self) -> str:
+        if self._context is None:
+            return ""
+        parts: list[str] = []
+        for msg in getattr(self._context, "messages", []) or []:
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip():
+                    parts.append(content.strip())
+        return " ".join(parts).strip()
+
+    async def _classify_mailbox_vs_carrier(self) -> bool:
+        """Disambiguate plain VOICEMAIL into mailbox (True) vs carrier/IVR (False)."""
+        transcript = self._extract_transcript_text()
+        if not transcript:
+            return False
+
+        if self._llm is not None and hasattr(self._llm, "run_inference"):
+            try:
+                sub_ctx = LLMContext(
+                    [{"role": "user", "content": transcript}],
+                    skip_set_tools_frame=True,
+                )
+                sub_resp = await asyncio.wait_for(
+                    self._llm.run_inference(
+                        sub_ctx,
+                        system_instruction=self._MAILBOX_SUBCLASSIFIER_PROMPT,
+                    ),
+                    timeout=5.0,
+                )
+                if isinstance(sub_resp, tuple):
+                    sub_resp = sub_resp[0]
+                if isinstance(sub_resp, str):
+                    upper = sub_resp.upper()
+                    if "VOICEMAIL_MAILBOX" in upper:
+                        return True
+                    if "VOICEMAIL_CARRIER" in upper:
+                        return False
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    f"{self}: Mailbox sub-classification failed ({type(exc).__name__}): {exc or repr(exc)}"
+                )
+
+        lower = transcript.lower()
+        return any(cue in lower for cue in self._MAILBOX_CUES)
 
 
 class TTSGate(FrameProcessor):
@@ -838,18 +925,6 @@ TIE-BREAKER RULE:
         self._mailbox_message_mode = mailbox_message_mode
         if custom_system_prompt is not None:
             self._prompt = custom_system_prompt
-            if mailbox_message_mode and "VOICEMAIL_MAILBOX" not in custom_system_prompt:
-                self._prompt = (
-                    f"{custom_system_prompt.rstrip()}\n\n"
-                    f"{self.MAILBOX_CLASSIFIER_RESPONSE_INSTRUCTION}"
-                )
-        elif mailbox_message_mode:
-            self._prompt = (
-                self.DEFAULT_SYSTEM_PROMPT.replace(
-                    self.CLASSIFIER_RESPONSE_INSTRUCTION,
-                    self.MAILBOX_CLASSIFIER_RESPONSE_INSTRUCTION,
-                )
-            )
         else:
             self._prompt = self.DEFAULT_SYSTEM_PROMPT
 
@@ -885,6 +960,8 @@ TIE-BREAKER RULE:
             conversation_notifier=self._conversation_notifier,
             voicemail_notifier=self._voicemail_notifier,
             mailbox_message_mode=mailbox_message_mode,
+            llm=self._classifier_llm,
+            context=self._context,
         )
         self._voicemail_gate = TTSGate(self._conversation_notifier, self._voicemail_notifier)
         self._llm_gate = LLMGate(self._conversation_notifier, self._voicemail_notifier)
